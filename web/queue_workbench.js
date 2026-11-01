@@ -8,7 +8,7 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 
-const BUILD = "2026-10-28a";
+const BUILD = "2026-11-01a";
 
 // Stale-JS detection (PWA caches extension JS hard): compare this bundle's BUILD
 // against the stamp the backend reads from web/queue_workbench.js ON DISK.
@@ -35,7 +35,6 @@ let panelOpen      = false;
 let liveViewerOpen = false;  // true while the live viewer is open; it keeps the frames polled with the panel closed
 let pollTimer      = null;
 let queueData      = { queue_running: [], queue_pending: [] };
-let livePreviewUrl = null;   // current object URL for the latest preview frame
 let isGenerating   = false;  // true while a job is actively running
 let savedJobs      = [];     // backlog persisted from a previous session
 let activeTab      = "queue"; // panel tab: "queue" | "history"
@@ -58,8 +57,12 @@ async function deleteItem(promptId) {
     });
 }
 
-async function interruptCurrent() {
-    await api.fetchApi("/interrupt", { method: "POST" });
+// With a prompt_id the server interrupts only that run, so a tap that lands as the next run starts
+// can't kill the wrong one; without one, whatever is running
+async function interruptRun(promptId) {
+    await api.fetchApi("/interrupt", promptId
+        ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt_id: promptId }) }
+        : { method: "POST" });
 }
 
 // ---------------------------------------------------------------------------
@@ -357,7 +360,7 @@ function createPanel() {
         historySearchTimer = setTimeout(() => setHistoryFilter({ q: search.value }), SEARCH_DEBOUNCE_MS);
     });
 
-    panel.append(header, statusBar, tabs, queueView, historyView);
+    panel.append(header, createLiveStage(), statusBar, tabs, queueView, historyView);
     document.body.appendChild(panel);
     updateTabs();
 
@@ -374,6 +377,142 @@ function createPanel() {
     });
 
     return panel;
+}
+
+// ---------------------------------------------------------------------------
+// Live stage — the running job's preview, pinned above the tabs. Built once in
+// createPanel() and updated in place, so switching tabs or rebuilding the queue
+// rows never touches it.
+// ---------------------------------------------------------------------------
+const STAGE_GRACE_MS      = 2000;   // how long the last frame stays after the run has ended
+const STAGE_COLLAPSED_KEY = "qm.liveStageCollapsed";
+const STAGE_STOP          = "background:#8b0000;border:none;color:#fff;border-radius:4px;cursor:pointer;flex-shrink:0;";
+
+let stageRunId     = null;    // the run the stage last saw running...
+let stageItem      = null;    // ...and its queue entry, for the title
+let lastRun        = null;    // { id, endedAt } of the run that ended last
+let stageCollapsed = false;
+
+// What the stage shows: the running run; for STAGE_GRACE_MS after that one ended, the run (ended); then nothing.
+// runningItem: the queue entry or null. last: { id, endedAt } or null.
+function stageModel(runningItem, last, now) {
+    if (runningItem) return { visible: true, promptId: runningItem[1], ended: false };
+    if (last && now - last.endedAt < STAGE_GRACE_MS) return { visible: true, promptId: last.id, ended: true };
+    return { visible: false, promptId: null, ended: false };
+}
+
+function collapsedPref(storage) {
+    try { return storage.getItem(STAGE_COLLAPSED_KEY) === "1"; } catch (e) { return false; }
+}
+
+function setCollapsedPref(storage, collapsed) {
+    try { storage.setItem(STAGE_COLLAPSED_KEY, collapsed ? "1" : "0"); } catch (e) { /* not remembered */ }
+}
+
+// The one place that notices a run ending: the run the stage saw running is gone from the queue
+function trackStageRun(running) {
+    const id = running ? running[1] : null;
+    if (stageRunId && stageRunId !== id) {
+        lastRun = { id: stageRunId, endedAt: Date.now() };
+        setTimeout(renderLiveStage, STAGE_GRACE_MS + 50);   // takes the stage away once the grace is over
+    }
+    stageRunId = id;
+    if (running) stageItem = running;
+}
+
+// The bar + label that showProgress() fills (same inner classes as the running row's block)
+const stageProgressHtml = (style) => `
+    <div class="qm-stage-progress" style="display:none;${style}">
+        <div style="height:3px;background:#2a2547;border-radius:2px;overflow:hidden;"><div class="qm-run-bar" style="height:100%;width:0;background:#7b5cfa;border-radius:2px;"></div></div>
+        <div class="qm-run-label" style="margin-top:3px;font-size:10px;color:#a99be0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"></div>
+    </div>`;
+
+function createLiveStage() {
+    stageCollapsed = collapsedPref(localStorage);
+    const stage = document.createElement("div");
+    stage.id = "qm-live-stage";
+    stage.style.cssText = "display:none;flex-direction:column;flex:0 1 auto;min-height:0;overflow:hidden;background:#17151f;border-bottom:1px solid #333;";
+    stage.innerHTML = `
+        <div style="display:flex;align-items:center;gap:8px;padding:6px 10px;flex-shrink:0;">
+            <span id="qm-stage-title" style="flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;"></span>
+            <div id="qm-stage-mini" style="display:none;flex:1 1 0;min-width:0;align-items:center;gap:8px;">
+                ${stageProgressHtml("flex:1 1 0;min-width:40px;")}
+                <button id="qm-stage-stop-mini" style="${STAGE_STOP}margin-left:auto;padding:2px 8px;font-size:11px;">Interrupt</button>
+            </div>
+            <button id="qm-stage-toggle" style="background:none;border:none;color:#aaa;font-size:14px;cursor:pointer;padding:4px 8px;margin:-4px -8px -4px auto;"></button>
+        </div>
+        <div id="qm-stage-body" style="display:flex;flex-direction:column;flex:1 1 auto;min-height:0;gap:6px;padding:0 10px 10px;">
+            <div style="flex:1 1 auto;min-height:0;display:flex;flex-direction:column;background:#000;border-radius:5px;overflow:hidden;">
+                <div id="qm-stage-wait" style="height:min(30vh,220px);display:flex;align-items:center;justify-content:center;color:#777;font-size:12px;">waiting for preview…</div>
+                <img id="qm-stage-img" alt="" style="display:none;width:100%;flex:0 1 auto;min-height:0;max-height:min(60vh,520px);object-fit:contain;">
+            </div>
+            ${stageProgressHtml("flex-shrink:0;")}
+            <button id="qm-stage-stop" style="${STAGE_STOP}width:100%;padding:8px;font-size:13px;">Interrupt</button>
+        </div>`;
+    stage.querySelector("#qm-stage-toggle").addEventListener("click", () => {
+        stageCollapsed = !stageCollapsed;
+        setCollapsedPref(localStorage, stageCollapsed);
+        renderLiveStage();
+    });
+    for (const btn of stage.querySelectorAll("#qm-stage-stop, #qm-stage-stop-mini")) {
+        btn.addEventListener("click", () => window._qmInterrupt(stage.dataset.promptId || null));
+    }
+    return stage;
+}
+
+// The one place a live frame goes to the screen; null shows the placeholder again
+function setLiveFrame(url) {
+    const img  = document.getElementById("qm-stage-img");
+    const wait = document.getElementById("qm-stage-wait");
+    if (!img || !wait) return;
+    if (url) img.src = url;
+    else img.removeAttribute("src");
+    img.style.display  = url ? "block" : "none";
+    wait.style.display = url ? "none" : "flex";
+}
+
+function renderLiveStage() {
+    const stage = document.getElementById("qm-live-stage");
+    if (!stage) return;
+    const running = (queueData.queue_running || [])[0] || null;
+    const model   = stageModel(running, lastRun, Date.now());
+    // With the stage up, the lists give way first, down to a floor that keeps the queue usable; only
+    // then does the preview shrink (flex shrinks in proportion to size, and a long list is the bigger one)
+    for (const id of ["qm-queue-view", "qm-history-view"]) {
+        const view = document.getElementById(id);
+        if (!view) continue;
+        view.style.minHeight  = model.visible ? "min(180px, 25vh)" : "";
+        view.style.flexShrink = model.visible ? "1000" : "";
+    }
+    if (!model.visible) {
+        if (stage.style.display !== "none") {
+            stage.style.display = "none";
+            stage.dataset.promptId = "";
+            setLiveFrame(null);   // the next run starts on the placeholder
+        }
+        return;
+    }
+    stage.style.display    = "flex";
+    stage.dataset.promptId = model.promptId;
+
+    const item  = stageItem?.[1] === model.promptId ? stageItem : null;
+    const name  = item && workflowName(item);
+    const title = stage.querySelector("#qm-stage-title");
+    title.textContent = `● ${model.ended ? "Ended" : "Live"} · ${shortId(model.promptId)}${name && !stageCollapsed ? ` · ${name}` : ""}`;
+    title.style.color = model.ended ? "#888" : "#c9b8ff";
+
+    stage.querySelector("#qm-stage-body").style.display = stageCollapsed ? "none" : "flex";
+    stage.querySelector("#qm-stage-mini").style.display = stageCollapsed ? "flex" : "none";
+    const toggle = stage.querySelector("#qm-stage-toggle");
+    toggle.textContent = stageCollapsed ? "▸" : "▾";
+    toggle.title       = stageCollapsed ? "Show the live preview" : "Collapse the live preview";
+
+    const progress = running ? runningProgress(estimates, running) : null;
+    for (const block of stage.querySelectorAll(".qm-stage-progress")) showProgress(block, progress);
+    for (const btn of stage.querySelectorAll("#qm-stage-stop, #qm-stage-stop-mini")) {
+        btn.disabled      = model.ended;
+        btn.style.opacity = model.ended ? "0.4" : "1";
+    }
 }
 
 function setTab(tab) {
@@ -2001,18 +2140,13 @@ function renderQueueRows() {
                     <span style="color:#6f6;font-size:14px;flex-shrink:0;">▶</span>
                     <span id="qm-thumb-container" style="position:relative;display:inline-flex;flex-shrink:0;width:44px;height:44px;overflow:hidden;border-radius:4px;">
                         ${thumbsHtml(thumbs, 44, "#3a5c3a", "#2a3a2a")}
-                        <img id="qm-live-preview"
-                             src=""
-                             style="display:none;position:absolute;top:0;left:0;width:44px;height:44px;object-fit:cover;border-radius:4px;border:2px solid #7b5cfa;z-index:99;background:#000;"
-                             >
                     </span>
                     <span style="display:flex;flex-direction:column;gap:2px;overflow:hidden;min-width:0;">
                         <span style="font-size:11px;color:#6a6;white-space:nowrap;"><span class="qm-load-workflow" data-running="true" style="color:#6f6;cursor:pointer;text-decoration:underline;text-decoration-style:dotted;" title="Load this workflow onto canvas">${shortId(id)}</span> · ${queuedAt(item)}</span>
                         ${nameHtml(workflowName(item))}
-                        <span id="qm-preview-label" style="color:#7b5cfa;font-size:10px;display:none;">● Live</span>
                     </span>
                 </span>
-                <button onclick="event.stopPropagation();window._qmInterrupt()" style="background:#8b0000;border:none;color:#fff;border-radius:4px;padding:2px 8px;cursor:pointer;font-size:11px;flex-shrink:0;">Interrupt</button>
+                <button data-prompt-id="${esc(id)}" onclick="event.stopPropagation();window._qmInterrupt(this.dataset.promptId)" style="background:#8b0000;border:none;color:#fff;border-radius:4px;padding:2px 8px;cursor:pointer;font-size:11px;flex-shrink:0;">Interrupt</button>
                 <div class="qm-run-progress" style="display:none;width:100%;margin-top:5px;">
                     <div style="height:3px;background:#2a3a2a;border-radius:2px;overflow:hidden;"><div class="qm-run-bar" style="height:100%;width:0;background:#6f6;border-radius:2px;"></div></div>
                     <div class="qm-run-label" style="margin-top:3px;font-size:10px;color:#6a6;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"></div>
@@ -2020,32 +2154,11 @@ function renderQueueRows() {
                 ${chipsRowHtml(chips)}
             `;
 
-            // Show "Live" label when preview frame loads
-            el.querySelector("#qm-live-preview")?.addEventListener("load", function() {
-                if (this.src && this.src !== window.location.href) {
-                    this.style.display = "block";
-                    const label = el.querySelector("#qm-preview-label");
-                    if (label) label.style.display = "block";
-                }
-            });
-
-            // Apply live preview immediately if animation is running
             el.querySelector(".qm-load-workflow")?.addEventListener("click", async (e) => {
                 e.stopPropagation();
                 await loadWorkflowFromItem(item);
             });
             attachDetail(el, item, info.get(id), renderQueue, "Running");
-
-            // If animation is active, apply current frame immediately
-            if (animTimer && livePreviewUrl) {
-                const previewEl = el.querySelector("#qm-live-preview");
-                if (previewEl) {
-                    previewEl.style.cssText = "display:block!important;position:absolute;top:0;left:0;width:44px;height:44px;object-fit:cover;border-radius:4px;border:2px solid #7b5cfa;z-index:99;background:#000;";
-                    previewEl.src = livePreviewUrl;
-                    const label = el.querySelector("#qm-preview-label");
-                    if (label) label.style.display = "block";
-                }
-            }
 
             runningEl.appendChild(el);
         }
@@ -3107,6 +3220,7 @@ async function refreshQueue() {
         const [data] = await Promise.all([fetchQueue(), refreshFreeze(), panelOpen ? refreshEstimates() : null]);
         queueData = data;
         const hasRunning = (queueData.queue_running || []).length > 0;
+        trackStageRun((queueData.queue_running || [])[0] || null);
         if (hasRunning && !isGenerating) {
             isGenerating     = true;
             wsFramesReceived = 0;
@@ -3114,10 +3228,10 @@ async function refreshQueue() {
         } else if (!hasRunning && isGenerating) {
             isGenerating = false;
             stopPreviewPolling();
-            stopPollAnimation();
             setTimeout(() => { if (!isGenerating) stopAnimation(); }, 2000);
         }
         renderQueue();
+        renderLiveStage();
     } catch (e) {
         console.warn("[QueueWorkbench] Failed to fetch queue:", e);
     }
@@ -3310,40 +3424,21 @@ function startAnimation(frames) {
 
     setTimeout(() => { oldFrames.forEach(u => URL.revokeObjectURL(u)); }, 3000);
 
-    // Apply to DOM if panel is open and element exists
-    function applyFrame() {
-        const previewEl = document.getElementById("qm-live-preview");
-        if (previewEl) {
-            previewEl.style.cssText = "display:block!important;position:absolute;top:0;left:0;width:44px;height:44px;object-fit:cover;border-radius:4px;border:2px solid #7b5cfa;z-index:99;background:#000;";
-            previewEl.src = animFrames[animIndex % animFrames.length] || "";
-        }
-        const label = document.getElementById("qm-preview-label");
-        if (label) label.style.display = "block";
-    }
-
     if (!wasRunning) {
         animTimer = setInterval(() => {
             if (animFrames.length === 0) return;
             const url = animFrames[animIndex % animFrames.length];
             animIndex++;
-            livePreviewUrl = url;
-            const el = document.getElementById("qm-live-preview");
-            if (!el) return;
+            if (!document.getElementById("qm-stage-img")) return;
             // Preload before swapping to prevent flash
             const preloader = new Image();
-            preloader.onload = () => {
-                const target = document.getElementById("qm-live-preview");
-                if (target) {
-                    target.style.cssText = "display:block!important;position:absolute;top:0;left:0;width:44px;height:44px;object-fit:cover;border-radius:4px;border:2px solid #7b5cfa;z-index:99;background:#000;";
-                    target.src = url;
-                }
-            };
+            preloader.onload = () => { if (animTimer) setLiveFrame(url); };
             preloader.src = url;
         }, 1000 / ANIM_FPS);
     }
 
     // Apply immediately in case panel is already open
-    applyFrame();
+    setLiveFrame(animFrames[0]);
 }
 
 function stopAnimation() {
@@ -3353,11 +3448,6 @@ function stopAnimation() {
     animFrames  = [];
     frameBuffer = [];
     animIndex   = 0;
-    livePreviewUrl = null;
-    const previewEl = document.getElementById("qm-live-preview");
-    if (previewEl) { previewEl.style.display = "none"; previewEl.src = ""; }
-    const label = document.getElementById("qm-preview-label");
-    if (label) label.style.display = "none";
 }
 
 function handlePreviewMessage(event) {
@@ -3471,7 +3561,6 @@ function historyMightHaveNewWorkflow() {
 api.addEventListener("execution_success", () => {
     isGenerating = false;
     stopPreviewPolling();
-    stopPollAnimation();
     setTimeout(() => { if (!isGenerating) stopAnimation(); }, 2000);
     api.fetchApi("/queue_workbench/preview/clear", { method: "POST" }).catch(() => {});
     historyMightHaveNewWorkflow();
@@ -3480,7 +3569,6 @@ api.addEventListener("execution_success", () => {
 api.addEventListener("execution_interrupted", () => {
     isGenerating = false;
     stopPreviewPolling();
-    stopPollAnimation();
     stopAnimation();
     historyMightHaveNewWorkflow();
 });
@@ -3489,14 +3577,12 @@ api.addEventListener("execution_error", historyMightHaveNewWorkflow);
 
 // ---------------------------------------------------------------------------
 // Fallback polling — polls server-side preview cache for non-submitting clients
-// WebSocket frames update livePreviewUrl directly at ~12fps for the submitting
-// client. For all other clients, we poll /queue_workbench/preview at 2fps.
+// WebSocket frames animate directly for the submitting client. For all other
+// clients, we poll /queue_workbench/frames.
 // ---------------------------------------------------------------------------
 let wsFramesReceived  = 0;  // count of WS preview frames received this job
 let previewPollTimer  = null;
 let lastPollUrl       = null;
-let lastStepId        = -1;   // track which step we last animated
-let lastFrameCount    = 0;    // ...and how many of its frames
 let lastFrameVersion  = null; // version of the last answer; the next poll asks only for newer frames
 let pollFrameUrls     = [];   // blob URLs for current polled step
 
@@ -3534,16 +3620,17 @@ function startPreviewPolling(firstDelay = 2000) {
         try {
             const since = lastFrameVersion === null ? "" : `since=${lastFrameVersion}&`;
             const res = await fetch(`/queue_workbench/frames?${since}t=${Date.now()}`);
+            if (previewPollTimer !== tick) return;   // stopped, or restarted, while the fetch was out
             if (res.ok) {
                 consecutive404s = 0;
                 if (res.status !== 204) {   // 204: nothing new since that version
                     const data = await res.json();
+                    if (previewPollTimer !== tick) return;
                     lastFrameVersion = data.version;
 
-                    if ((data.step_id !== lastStepId || data.count !== lastFrameCount) && data.frames?.length > 0) {
-                        lastStepId     = data.step_id;
-                        lastFrameCount = data.count;
-
+                    // A 200 means the server's version moved on. The server keeps only the newest frames of a
+                    // step, so during a long burst step_id and count stay the same while the frames change.
+                    if (data.frames?.length > 0) {
                         // Revoke old poll frame URLs
                         pollFrameUrls.forEach(u => URL.revokeObjectURL(u));
                         pollFrameUrls = data.frames.map(b64 => base64ToUrl(b64));
@@ -3569,32 +3656,7 @@ function stopPreviewPolling() {
     if (lastPollUrl) { URL.revokeObjectURL(lastPollUrl); lastPollUrl = null; }
     pollFrameUrls.forEach(u => URL.revokeObjectURL(u));
     pollFrameUrls    = [];
-    lastStepId       = -1;
-    lastFrameCount   = 0;
     lastFrameVersion = null;
-}
-
-// Poll-based animation — updates img src directly from endpoint, no blob URLs
-let pollAnimTimer = null;
-function startPollAnimation(initialUrl) {
-    if (pollAnimTimer) return;
-    const el = document.getElementById("qm-live-preview");
-    if (!el) return;
-    el.style.cssText = "display:block!important;position:absolute;top:0;left:0;width:44px;height:44px;object-fit:cover;border-radius:4px;border:2px solid #7b5cfa;z-index:99;background:#000;";
-    el.removeAttribute("alt"); // remove alt text so broken frames show nothing
-    el.src = initialUrl;
-    const label = document.getElementById("qm-preview-label");
-    if (label) label.style.display = "block";
-
-    pollAnimTimer = setInterval(() => {
-        const img = document.getElementById("qm-live-preview");
-        if (!img) { clearInterval(pollAnimTimer); pollAnimTimer = null; return; }
-        img.src = `/queue_workbench/preview?t=${Date.now()}`;
-    }, 500);
-}
-
-function stopPollAnimation() {
-    if (pollAnimTimer) { clearInterval(pollAnimTimer); pollAnimTimer = null; }
 }
 
 // NOTE: We deliberately do NOT listen to the "status" websocket event here for polling.
@@ -3604,8 +3666,8 @@ function stopPollAnimation() {
 // Polling via setInterval(refreshQueue, 2000) is sufficient.
 
 // Expose interrupt for inline button
-window._qmInterrupt = async () => {
-    await interruptCurrent();
+window._qmInterrupt = async (promptId) => {
+    await interruptRun(promptId);
     await refreshQueue();
 };
 

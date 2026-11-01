@@ -12,9 +12,10 @@ globalThis.document = { hidden: false, getElementById: () => null, addEventListe
 const api = { addEventListener() {} };
 // The poll's timers run at once, so a test doesn't wait out the 500 ms between polls
 const soon = (fn) => globalThis.setTimeout(fn, 0);
-const { previewImage, shouldPollFrames, polling } = new Function("app", "api", "setTimeout", src + `
-return { previewImage, shouldPollFrames, polling: {
+const { previewImage, shouldPollFrames, stageModel, collapsedPref, setCollapsedPref, interruptRun, STAGE_COLLAPSED_KEY, stageRuns, polling } = new Function("app", "api", "setTimeout", src + `
+return { previewImage, shouldPollFrames, stageModel, collapsedPref, setCollapsedPref, interruptRun, STAGE_COLLAPSED_KEY, stageRuns: { track: trackStageRun, last: () => lastRun }, polling: {
     start: startPreviewPolling, stop: stopPreviewPolling, animFrames: () => animFrames,
+    reset() { stopPreviewPolling(); stopAnimation(); },
     setState(s) { isGenerating = s.isGenerating; panelOpen = s.panelOpen; },
 } };`)({ registerExtension() {} }, api, soon);
 
@@ -70,6 +71,7 @@ test("frames are polled only while generating with the panel or the viewer open 
 
 // A server that answers each poll from `answers`, then ends the run. Calls log the URL and what was animating.
 async function runPolls(answers) {
+    polling.reset();
     const calls = [];
     globalThis.fetch = async (url) => {
         calls.push({ url, anim: polling.animFrames() });
@@ -126,6 +128,105 @@ test("a poll stopped while its fetch was out doesn't carry on beside the restart
     polling.setState({ isGenerating: false, panelOpen: true });
     out[1]();
     await new Promise(r => setTimeout(r, 10));
+});
+
+const running = [7, "0123456789abcdef", {}, {}];
+const next    = [8, "fedcba9876543210", {}, {}];
+
+test("the stage shows the running run", () => {
+    assert.deepEqual(stageModel(running, null, 1000), { visible: true, promptId: running[1], ended: false });
+    assert.deepEqual(stageModel(running, { id: "old", endedAt: 0 }, 1000), { visible: true, promptId: running[1], ended: false });
+});
+
+test("the stage stays 2 s on the run that just ended, then goes", () => {
+    const last = { id: "abc", endedAt: 10000 };
+    assert.deepEqual(stageModel(null, last, 11500), { visible: true, promptId: "abc", ended: true });
+    assert.deepEqual(stageModel(null, last, 12500), { visible: false, promptId: null, ended: false });
+    assert.equal(stageModel(null, null, 12500).visible, false);
+});
+
+test("a run that starts within the grace period takes the stage over", () => {
+    const last = { id: running[1], endedAt: 10000 };
+    assert.deepEqual(stageModel(next, last, 10500), { visible: true, promptId: next[1], ended: false });
+});
+
+test("the collapsed choice is remembered: expanded by default", () => {
+    const store = {};
+    const storage = { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); } };
+    assert.equal(collapsedPref(storage), false);
+    setCollapsedPref(storage, true);
+    assert.equal(store[STAGE_COLLAPSED_KEY], "1");
+    assert.equal(collapsedPref(storage), true);
+    setCollapsedPref(storage, false);
+    assert.equal(store[STAGE_COLLAPSED_KEY], "0");
+    assert.equal(collapsedPref(storage), false);
+});
+
+test("the stage notices a run that left the queue, and a run replaced by the next one", () => {
+    stageRuns.track(running);
+    assert.equal(stageRuns.last(), null, "still running");
+    stageRuns.track(running);
+    assert.equal(stageRuns.last(), null);
+    const before = Date.now();
+    stageRuns.track(null);
+    assert.equal(stageRuns.last().id, running[1]);
+    assert.ok(stageRuns.last().endedAt >= before);
+    const ended = stageRuns.last();
+    stageRuns.track(null);
+    assert.equal(stageRuns.last(), ended, "an empty queue again doesn't end it twice");
+    stageRuns.track(next);
+    stageRuns.track(running);
+    assert.equal(stageRuns.last().id, next[1], "the next run took over: the one before it has ended");
+});
+
+test("a storage that throws leaves the stage expanded", () => {
+    const broken = { getItem() { throw new Error("denied"); }, setItem() { throw new Error("denied"); } };
+    assert.equal(collapsedPref(broken), false);
+    setCollapsedPref(broken, true);
+});
+
+test("interrupting a run names it, interrupting without one is an empty POST", async () => {
+    const calls = [];
+    api.fetchApi = async (url, init) => { calls.push({ url, init }); return { ok: true }; };
+    await interruptRun("abc");
+    assert.equal(calls[0].url, "/interrupt");
+    assert.equal(calls[0].init.method, "POST");
+    assert.deepEqual(JSON.parse(calls[0].init.body), { prompt_id: "abc" });
+    await interruptRun(null);
+    assert.equal(calls[1].url, "/interrupt");
+    assert.equal(calls[1].init.method, "POST");
+    assert.equal(calls[1].init.body, undefined);
+});
+
+test("every 200 with frames restarts the animation, also when the step and the count stay the same", async () => {
+    // The server keeps the newest 50 frames of a step: during a long burst count sticks at 50 and so does step_id
+    const calls = await runPolls([step(3, 50, 10), step(3, 50, 11)]);
+    const [none, first, second] = calls.map(c => c.anim);
+    assert.equal(none.length, 0);
+    assert.equal(first.length, 50);
+    assert.equal(second.length, 50);
+    assert.notEqual(second, first, "the second set of frames is what animates");
+});
+
+test("an answer to a poll that was stopped meanwhile starts no animation", async () => {
+    for (const slow of ["fetch", "json"]) {
+        polling.reset();
+        const out = [];
+        const body = step(3, 2, 10).body;
+        globalThis.fetch = () => new Promise(resolve => out.push(() => resolve({
+            ok: true, status: 200,
+            json: () => slow === "fetch" ? Promise.resolve(body) : new Promise(r => out.push(() => r(body))),
+        })));
+        polling.setState({ isGenerating: true, panelOpen: true });
+        polling.start(0);
+        await new Promise(r => setTimeout(r, 10));
+        if (slow === "json") { out.shift()(); await new Promise(r => setTimeout(r, 10)); }
+        polling.stop();
+        out.shift()();
+        await new Promise(r => setTimeout(r, 10));
+        assert.equal(polling.animFrames().length, 0, `stopped while the ${slow} was out`);
+        polling.setState({ isGenerating: false, panelOpen: true });
+    }
 });
 
 let failed = 0;
