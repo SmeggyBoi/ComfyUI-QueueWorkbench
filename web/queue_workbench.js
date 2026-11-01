@@ -2678,7 +2678,7 @@ function viewerItems(run) {
 
 // Pinch, double-tap and drag-pan of the image image() returns inside `stage` (null for a video: nothing
 // to zoom). A swipe at 1× calls onSwipe(±1), a tap beside the image onClose(). reset() puts the zoom
-// back when the stage shows something else.
+// (and the image's transform) back when the stage shows something else.
 function attachZoom(stage, { image, onSwipe, onClose }) {
     const pointers = new Map();   // pointerId -> point, relative to the stage's centre
     let view    = { scale: 1, x: 0, y: 0 };
@@ -2749,7 +2749,15 @@ function attachZoom(stage, { image, onSwipe, onClose }) {
     stage.addEventListener("pointerup", lift);
     stage.addEventListener("pointercancel", lift);
     stage.addEventListener("click", () => { if (onClose && gesture?.target === stage && !gesture.moved && !gesture.multi) onClose(); });
-    return { reset() { view = { scale: 1, x: 0, y: 0 }; pointers.clear(); lastTap = null; } };
+    return {
+        reset() {
+            view = { scale: 1, x: 0, y: 0 };
+            pointers.clear();
+            lastTap = null;
+            const img = image();
+            if (img) img.style.transform = "";   // an <img> that stays (the live viewer's) keeps its old zoom otherwise
+        },
+    };
 }
 
 // items: [{ url, label, video, caption }], starting at items[index]

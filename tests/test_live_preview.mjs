@@ -625,13 +625,22 @@ test("a run that starts while the viewer is open takes it over: new label, empty
         polling.setState({ isGenerating: true, panelOpen: true });
         openLiveViewer();
         setLiveFrame("blob:old");
+        const pane = view().found[".qm-live-pane"];
+        const tap  = () => {
+            pane.listeners.pointerdown[0]({ pointerId: 1, target: frameOf(view()), clientX: 200, clientY: 150 });
+            pane.listeners.pointerup[0]({ pointerId: 1, type: "pointerup", clientX: 200, clientY: 150 });
+        };
+        tap(); tap();
+        assert.match(frameOf(view()).style.transform, /scale\(2\.5\)/, "zoomed in on the old run");
         await runOver(queue, () => ({ ok: true, json: async () => endedWith("success", "execution_success") }));
         assert.match(view().found[".qm-live-title"].textContent, /^● Finished · /);
+        assert.match(frameOf(view()).style.transform, /scale\(2\.5\)/, "an ended run keeps the zoom");
         queue.set(next);
         api.fetchApi = async (url) => ({ ok: true, json: async () => url === "/queue" ? queueOf(next) : { paused: false, editing: [] } });
         await stageRuns.refresh();
         assert.equal(view().found[".qm-live-title"].textContent, `● Live · ${next[1].slice(0, 8)}…`);
         assert.equal(frameOf(view()).style.display, "none", "the old run's frame is gone");
+        assert.equal(frameOf(view()).style.transform, "", "the new run starts unzoomed on the one persistent <img>");
         assert.notEqual(view().found[".qm-live-wait"].style.display, "none");
         assert.equal(view().found[".qm-live-stop"].disabled, false);
         const stopped = [];
@@ -642,6 +651,7 @@ test("a run that starts while the viewer is open takes it over: new label, empty
         assert.deepEqual(stopped, [next[1]]);
         setLiveFrame("blob:new");
         assert.equal(frameOf(view()).src, "blob:new");
+        assert.equal(frameOf(view()).style.transform, "", "its first frame is unzoomed too");
     });
 });
 
