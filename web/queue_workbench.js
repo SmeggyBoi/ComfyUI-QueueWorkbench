@@ -471,27 +471,47 @@ function setLiveFrame(url) {
     wait.style.display = url ? "none" : "flex";
 }
 
+// With the stage up, the lists give way first, down to a floor that keeps the queue usable; only
+// then does the preview shrink (flex shrinks in proportion to size, and a long list is the bigger one)
+function setStageRoom(on) {
+    for (const id of ["qm-queue-view", "qm-history-view"]) {
+        const view = document.getElementById(id);
+        if (!view) continue;
+        view.style.minHeight  = on ? "min(180px, 25vh)" : "";
+        view.style.flexShrink = on ? "1000" : "";
+    }
+}
+
+function hideLiveStage() {
+    const stage = document.getElementById("qm-live-stage");
+    if (!stage) return;
+    setStageRoom(false);
+    if (stage.style.display !== "none") {
+        stage.style.display = "none";
+        stage.dataset.promptId = "";
+        setLiveFrame(null);   // the next run starts on the placeholder
+    }
+}
+
+// The panel closes. refreshQueue() only runs while it is open, so a run that ends meanwhile would be
+// noticed as ending on the next open: the stage would show a stale frame as "Ended" for the grace period.
+function resetLiveStage() {
+    stageRunId = null;
+    stageItem  = null;
+    lastRun    = null;
+    hideLiveStage();
+}
+
 function renderLiveStage() {
     const stage = document.getElementById("qm-live-stage");
     if (!stage) return;
     const running = (queueData.queue_running || [])[0] || null;
     const model   = stageModel(running, lastRun, Date.now());
-    // With the stage up, the lists give way first, down to a floor that keeps the queue usable; only
-    // then does the preview shrink (flex shrinks in proportion to size, and a long list is the bigger one)
-    for (const id of ["qm-queue-view", "qm-history-view"]) {
-        const view = document.getElementById(id);
-        if (!view) continue;
-        view.style.minHeight  = model.visible ? "min(180px, 25vh)" : "";
-        view.style.flexShrink = model.visible ? "1000" : "";
-    }
     if (!model.visible) {
-        if (stage.style.display !== "none") {
-            stage.style.display = "none";
-            stage.dataset.promptId = "";
-            setLiveFrame(null);   // the next run starts on the placeholder
-        }
+        hideLiveStage();
         return;
     }
+    setStageRoom(true);
     stage.style.display    = "flex";
     stage.dataset.promptId = model.promptId;
 
@@ -3220,7 +3240,7 @@ async function refreshQueue() {
         const [data] = await Promise.all([fetchQueue(), refreshFreeze(), panelOpen ? refreshEstimates() : null]);
         queueData = data;
         const hasRunning = (queueData.queue_running || []).length > 0;
-        trackStageRun((queueData.queue_running || [])[0] || null);
+        if (panelOpen) trackStageRun((queueData.queue_running || [])[0] || null);   // an answer that lands after the panel closed must not start tracking again
         if (hasRunning && !isGenerating) {
             isGenerating     = true;
             wsFramesReceived = 0;
@@ -3231,7 +3251,7 @@ async function refreshQueue() {
             setTimeout(() => { if (!isGenerating) stopAnimation(); }, 2000);
         }
         renderQueue();
-        renderLiveStage();
+        if (panelOpen) renderLiveStage();
     } catch (e) {
         console.warn("[QueueWorkbench] Failed to fetch queue:", e);
     }
@@ -3266,6 +3286,7 @@ function togglePanel() {
         Promise.all([refreshWorkflowNames(), probeEditSupport()]).then(() => { renderQueue(); renderSaved(); renderHistory(); });
     } else {
         stopPolling();
+        resetLiveStage();
         hideDetailCard();
         leaveComparePick();
         renderHistory();
@@ -3414,6 +3435,9 @@ const ANIM_FPS       = 12;
 const BURST_GAP_MS   = 200; // ms silence = new step starting
 const MAX_BUFFER     = 50;  // trigger animation if buffer hits this size
 
+// The frames go to the stage and the viewer, so there is nothing to paint while neither is open
+const framesWanted = () => panelOpen || liveViewerOpen;
+
 function startAnimation(frames) {
     if (frames.length === 0) return;
 
@@ -3426,7 +3450,7 @@ function startAnimation(frames) {
 
     if (!wasRunning) {
         animTimer = setInterval(() => {
-            if (animFrames.length === 0) return;
+            if (!framesWanted() || animFrames.length === 0) return;   // no preloads into a hidden panel; the tick that finds it open paints again
             const url = animFrames[animIndex % animFrames.length];
             animIndex++;
             if (!document.getElementById("qm-stage-img")) return;
@@ -3438,7 +3462,7 @@ function startAnimation(frames) {
     }
 
     // Apply immediately in case panel is already open
-    setLiveFrame(animFrames[0]);
+    if (framesWanted()) setLiveFrame(animFrames[0]);
 }
 
 function stopAnimation() {
@@ -3448,6 +3472,8 @@ function stopAnimation() {
     animFrames  = [];
     frameBuffer = [];
     animIndex   = 0;
+    // While the stage shows the run (or its grace period) the last frame stays; otherwise it would greet the next run
+    if (document.getElementById("qm-live-stage")?.style.display === "none") setLiveFrame(null);
 }
 
 function handlePreviewMessage(event) {

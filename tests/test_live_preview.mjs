@@ -8,15 +8,19 @@ const fake = () => new Proxy(function () {}, {
 });
 globalThis.window   = { matchMedia: () => ({ matches: true }), innerWidth: 1000, addEventListener() {} };
 globalThis.document = { hidden: false, getElementById: () => null, addEventListener() {}, removeEventListener() {},
-                        createElement: () => fake(), body: { appendChild() {} }, querySelectorAll: () => [] };
+                        createElement: () => fake(), body: { appendChild() {} }, querySelector: () => null, querySelectorAll: () => [] };
 const api = { addEventListener() {} };
 // The poll's timers run at once, so a test doesn't wait out the 500 ms between polls
 const soon = (fn) => globalThis.setTimeout(fn, 0);
 const { previewImage, shouldPollFrames, stageModel, collapsedPref, setCollapsedPref, interruptRun, STAGE_COLLAPSED_KEY, stageRuns, polling } = new Function("app", "api", "setTimeout", src + `
-return { previewImage, shouldPollFrames, stageModel, collapsedPref, setCollapsedPref, interruptRun, STAGE_COLLAPSED_KEY, stageRuns: { track: trackStageRun, last: () => lastRun }, polling: {
+return { previewImage, shouldPollFrames, stageModel, collapsedPref, setCollapsedPref, interruptRun, STAGE_COLLAPSED_KEY, stageRuns: {
+    track: trackStageRun, last: () => lastRun, id: () => stageRunId, reset: resetLiveStage,
+    render: renderLiveStage, refresh: refreshQueue, setQueue(q) { queueData = q; },
+}, polling: {
+    startAnimation, stopAnimation,
     start: startPreviewPolling, stop: stopPreviewPolling, animFrames: () => animFrames,
     reset() { stopPreviewPolling(); stopAnimation(); },
-    setState(s) { isGenerating = s.isGenerating; panelOpen = s.panelOpen; },
+    setState(s) { isGenerating = s.isGenerating; panelOpen = s.panelOpen; liveViewerOpen = s.viewerOpen ?? false; },
 } };`)({ registerExtension() {} }, api, soon);
 
 const tests = [];
@@ -196,6 +200,96 @@ test("interrupting a run names it, interrupting without one is an empty POST", a
     assert.equal(calls[1].url, "/interrupt");
     assert.equal(calls[1].init.method, "POST");
     assert.equal(calls[1].init.body, undefined);
+});
+
+// A page with just the elements the stage touches; each id gets one element, any selector inside it another
+function fakeDom() {
+    const el = () => ({ style: {}, dataset: {}, removeAttribute() { delete this.src; }, querySelector: () => el(), querySelectorAll: () => [] });
+    const dom = Object.fromEntries(["qm-live-stage", "qm-queue-view", "qm-history-view", "qm-stage-img", "qm-stage-wait"].map(id => [id, el()]));
+    dom["qm-live-stage"].style.display = "none";
+    return dom;
+}
+async function withDom(dom, fn) {
+    const real = document.getElementById;
+    document.getElementById = (id) => dom[id] ?? null;
+    try { await fn(); } finally { document.getElementById = real; polling.reset(); stageRuns.reset(); stageRuns.setQueue({ queue_running: [], queue_pending: [] }); polling.setState({ isGenerating: false, panelOpen: false }); }
+}
+const queueOf = (...items) => ({ queue_running: items, queue_pending: [] });
+
+test("a run that ends while the panel is closed isn't shown as ended when it opens again", async () => {
+    const dom = fakeDom();
+    await withDom(dom, () => {
+        stageRuns.setQueue(queueOf(running));
+        stageRuns.track(running);
+        stageRuns.render();
+        assert.equal(dom["qm-live-stage"].style.display, "flex");
+        assert.equal(dom["qm-queue-view"].style.flexShrink, "1000");
+        stageRuns.reset();   // the panel closes
+        assert.equal(dom["qm-live-stage"].style.display, "none", "nothing stale is waiting behind the closed panel");
+        assert.equal(dom["qm-queue-view"].style.flexShrink, "");
+        stageRuns.setQueue(queueOf());   // the run ended meanwhile; the panel opens and its first refresh finds an empty queue
+        stageRuns.track(null);
+        stageRuns.render();
+        assert.equal(stageRuns.last(), null);
+        assert.equal(dom["qm-live-stage"].style.display, "none");
+    });
+});
+
+test("a queue refresh that lands after the panel closed leaves the stage alone", async () => {
+    const dom = fakeDom();
+    api.fetchApi = async (url) => ({ ok: true, json: async () => url === "/queue" ? queueOf(running) : { paused: false, editing: [] } });
+    await withDom(dom, async () => {
+        polling.setState({ isGenerating: false, panelOpen: false });
+        await stageRuns.refresh();
+        assert.equal(stageRuns.id(), null);
+        assert.equal(dom["qm-live-stage"].style.display, "none");
+        polling.reset();
+        polling.setState({ isGenerating: false, panelOpen: true });
+        await stageRuns.refresh();
+        assert.equal(stageRuns.id(), running[1], "with the panel open the run is tracked");
+        assert.equal(dom["qm-live-stage"].style.display, "flex");
+    });
+});
+
+test("the animation paints only while the panel or the viewer is open", async () => {
+    const dom = fakeDom();
+    let preloads = 0;
+    globalThis.Image = class { set src(url) { preloads++; queueMicrotask(() => this.onload()); } };
+    const tick = () => new Promise(r => setTimeout(r, 250));
+    await withDom(dom, async () => {
+        polling.setState({ isGenerating: true, panelOpen: false });
+        polling.startAnimation(["blob:a", "blob:b"]);
+        await tick();
+        assert.equal(preloads, 0, "no preloads into a closed panel");
+        assert.equal(dom["qm-stage-img"].src, undefined, "no frame written either");
+        polling.setState({ isGenerating: true, panelOpen: true });
+        await tick();
+        assert.ok(preloads > 0, "the panel opens: the animation paints again");
+        assert.ok(["blob:a", "blob:b"].includes(dom["qm-stage-img"].src));
+        polling.setState({ isGenerating: true, panelOpen: false });
+        const painted = preloads;
+        await tick();
+        assert.equal(preloads, painted, "the panel closes: painting stops");
+        polling.setState({ isGenerating: true, panelOpen: false, viewerOpen: true });
+        await tick();
+        assert.ok(preloads > painted, "an open viewer wants frames with the panel closed");
+    });
+});
+
+test("stopping the animation keeps the last frame while the stage shows it, and clears it when the stage is away", async () => {
+    const dom = fakeDom();
+    globalThis.Image = class { set src(url) { queueMicrotask(() => this.onload()); } };
+    await withDom(dom, async () => {
+        polling.setState({ isGenerating: true, panelOpen: true });
+        dom["qm-live-stage"].style.display = "flex";
+        polling.startAnimation(["blob:a"]);
+        assert.equal(dom["qm-stage-img"].src, "blob:a");
+        polling.stopAnimation();
+        assert.equal(dom["qm-stage-img"].src, "blob:a", "the grace period still shows it");
+        dom["qm-live-stage"].style.display = "none";
+        polling.stopAnimation();
+        assert.equal(dom["qm-stage-img"].src, undefined, "no stale frame is left for the next run");
+    });
 });
 
 test("every 200 with frames restarts the animation, also when the step and the count stay the same", async () => {
