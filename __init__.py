@@ -10,7 +10,6 @@ import json
 import os
 import re
 import threading
-import time
 import traceback
 import urllib.parse
 import urllib.request
@@ -20,7 +19,7 @@ import folder_paths
 from aiohttp import web
 from server import PromptServer
 
-from . import download, estimates, freeze, oom_retry, summary
+from . import download, estimates, freeze, live_frames, oom_retry, summary
 
 WEB_DIRECTORY = "./web"
 NODE_CLASS_MAPPINGS = {}
@@ -47,55 +46,7 @@ def _load_config():
 _config = _load_config()
 
 
-# ---------------------------------------------------------------------------
-# Live preview capture
-# ---------------------------------------------------------------------------
-_latest_preview  = None
-_step_frames     = []       # frames for the current diffusion step
-_step_id         = 0        # increments each time a new step starts
-_last_frame_time = 0.0
-_STEP_GAP_S      = 0.4      # 400ms silence = new step boundary
-_preview_lock    = threading.Lock()
-
-
-def _find_jpeg(data):
-    """Extract raw JPEG/PNG bytes from the shapes preview events come in."""
-    if isinstance(data, (bytes, bytearray)):
-        raw = bytes(data)
-        for i in range(min(64, len(raw) - 1)):
-            if raw[i:i + 2] == b'\xff\xd8' or raw[i:i + 4] == b'\x89PNG':
-                return raw[i:]
-    elif isinstance(data, (list, tuple)) and data:
-        return _find_jpeg(data[0])
-    elif isinstance(data, dict):
-        for key in ('images', 'image', 'data', 'preview'):
-            val = data.get(key)
-            if val is None:
-                continue
-            if isinstance(val, list) and val:
-                val = val[0]
-            result = _find_jpeg(val)
-            if result:
-                return result
-    return None
-
-
-def _capture_preview(event, data):
-    """Buffer a preview frame for the current diffusion step."""
-    global _latest_preview, _step_frames, _step_id, _last_frame_time
-    if event != "b_preview" and event != 1:
-        return
-    jpeg = _find_jpeg(data)
-    if not jpeg:
-        return
-    now = time.time()
-    with _preview_lock:
-        if now - _last_frame_time > _STEP_GAP_S and _step_frames:   # gap in frames = new step
-            _step_frames = []
-            _step_id += 1
-        _last_frame_time = now
-        _latest_preview = jpeg
-        _step_frames.append(jpeg)
+_frames = live_frames.LiveFrames()
 
 
 # ---------------------------------------------------------------------------
@@ -219,7 +170,8 @@ def _hooked_send_sync(event, data, sid=None):
     except Exception:
         print(f"[QueueWorkbench] estimates hook error:\n{traceback.format_exc()}")
     try:
-        _capture_preview(event, data)
+        _frames.capture(event, data)
+        _frames.on_event(event, data)
         if _config["ntfy_url"]:
             if event == "execution_start":
                 _summary.on_start()
@@ -258,7 +210,7 @@ if hasattr(server, "send_bytes_sync"):
 
     def _hooked_send_bytes_sync(event, data, sid=None):
         try:
-            _capture_preview(event, data)
+            _frames.capture(event, data)
         except Exception:
             print(f"[QueueWorkbench] preview hook error:\n{traceback.format_exc()}")
         return _orig_send_bytes_sync(event, data, sid)
@@ -274,8 +226,7 @@ routes = server.routes
 
 @routes.get("/queue_workbench/preview")
 async def get_preview(request):
-    with _preview_lock:
-        data = _latest_preview
+    data = _frames.latest()
     if data is None:
         return web.Response(status=404)
     return web.Response(body=data, content_type="image/jpeg", headers={"Cache-Control": "no-store"})
@@ -283,23 +234,24 @@ async def get_preview(request):
 
 @routes.get("/queue_workbench/frames")
 async def get_frames(request):
-    """All frames of the current diffusion step as base64 JSON."""
-    with _preview_lock:
-        frames  = list(_step_frames)
-        step_id = _step_id
-    if not frames:
+    """All frames of the current diffusion step as base64 JSON. With ?since=<version> from the last
+    answer, an unchanged step is a 204 with no body."""
+    result = _frames.frames()
+    if result is None:
         return web.Response(status=404)
-    encoded = [base64.b64encode(f).decode() for f in frames]
-    return web.json_response({"frames": encoded, "step_id": step_id, "count": len(encoded)})
+    try:
+        since = int(request.rel_url.query.get("since", ""))
+    except ValueError:
+        since = None
+    if since == result["version"]:
+        return web.Response(status=204)
+    result["frames"] = [base64.b64encode(f).decode() for f in result["frames"]]
+    return web.json_response(result)
 
 
 @routes.post("/queue_workbench/preview/clear")
 async def clear_preview(request):
-    global _latest_preview, _step_frames, _step_id
-    with _preview_lock:
-        _latest_preview = None
-        _step_frames = []
-        _step_id = 0
+    _frames.clear()
     return web.Response(status=200)
 
 
