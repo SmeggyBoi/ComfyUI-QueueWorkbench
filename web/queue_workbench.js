@@ -33,6 +33,7 @@ let freezeState    = { paused: false, editing: [] };   // /queue_workbench/freez
 const isFrozen     = () => freezeState.paused || freezeState.editing.length > 0;
 let panelOpen      = false;
 let liveViewerOpen = false;  // true while the live viewer is open; it keeps the frames polled with the panel closed
+let liveViewer     = null;   // { frame(url), render() } of the open live viewer
 let pollTimer      = null;
 let queueData      = { queue_running: [], queue_pending: [] };
 let isGenerating   = false;  // true while a job is actively running
@@ -414,7 +415,7 @@ function trackStageRun(running) {
     const id = running ? running[1] : null;
     if (stageRunId && stageRunId !== id) {
         lastRun = { id: stageRunId, endedAt: Date.now() };
-        setTimeout(renderLiveStage, STAGE_GRACE_MS + 50);   // takes the stage away once the grace is over
+        setTimeout(() => { if (panelOpen) renderLiveStage(); }, STAGE_GRACE_MS + 50);   // takes the stage away once the grace is over; a closed panel has no stage to take
     }
     stageRunId = id;
     if (running) stageItem = running;
@@ -444,11 +445,12 @@ function createLiveStage() {
         <div id="qm-stage-body" style="display:flex;flex-direction:column;flex:1 1 auto;min-height:0;gap:6px;padding:0 10px 10px;">
             <div style="flex:1 1 auto;min-height:0;display:flex;flex-direction:column;background:#000;border-radius:5px;overflow:hidden;">
                 <div id="qm-stage-wait" style="height:min(30vh,220px);display:flex;align-items:center;justify-content:center;color:#777;font-size:12px;">waiting for preview…</div>
-                <img id="qm-stage-img" alt="" style="display:none;width:100%;flex:0 1 auto;min-height:0;max-height:min(60vh,520px);object-fit:contain;">
+                <img id="qm-stage-img" alt="" title="Open full screen" style="display:none;width:100%;flex:0 1 auto;min-height:0;max-height:min(60vh,520px);object-fit:contain;cursor:zoom-in;">
             </div>
             ${stageProgressHtml("flex-shrink:0;")}
             <button id="qm-stage-stop" style="${STAGE_STOP}width:100%;padding:8px;font-size:13px;">Interrupt</button>
         </div>`;
+    stage.querySelector("#qm-stage-img").addEventListener("click", openLiveViewer);
     stage.querySelector("#qm-stage-toggle").addEventListener("click", () => {
         stageCollapsed = !stageCollapsed;
         setCollapsedPref(localStorage, stageCollapsed);
@@ -462,6 +464,7 @@ function createLiveStage() {
 
 // The one place a live frame goes to the screen; null shows the placeholder again
 function setLiveFrame(url) {
+    if (url) liveViewer?.frame(url);   // clearing the stage leaves the live viewer on its last frame
     const img  = document.getElementById("qm-stage-img");
     const wait = document.getElementById("qm-stage-wait");
     if (!img || !wait) return;
@@ -2673,80 +2676,30 @@ function viewerItems(run) {
     return outputMedia(run.outputs).map(m => ({ ...m, caption }));
 }
 
-// items: [{ url, label, video, caption }], starting at items[index]
-function openViewer(items, index) {
-    hideDetailCard();
-    const overlay = document.createElement("div");
-    overlay.style.cssText = "position:fixed;inset:0;z-index:10002;background:#000;display:flex;flex-direction:column;font:13px sans-serif;color:#ddd;";
-    const nav = side => `position:absolute;top:50%;${side}:8px;transform:translateY(-50%);background:#0009;border:none;color:#fff;font-size:30px;line-height:1;width:44px;height:64px;border-radius:6px;cursor:pointer;`;
-    overlay.innerHTML = `
-        <div class="qm-viewer-stage" style="flex:1;min-height:0;overflow:hidden;display:flex;align-items:center;justify-content:center;touch-action:none;user-select:none;"></div>
-        <button class="qm-viewer-prev" title="Previous (←)" style="${nav("left")}">‹</button>
-        <button class="qm-viewer-next" title="Next (→)" style="${nav("right")}">›</button>
-        <button class="qm-viewer-close" title="Close (Esc)" style="position:absolute;top:8px;right:8px;background:#0009;border:none;color:#fff;font-size:20px;width:40px;height:40px;border-radius:6px;cursor:pointer;">✕</button>
-        <div style="display:flex;align-items:center;gap:10px;padding:8px 16px;background:#111;">
-            <span class="qm-viewer-count" style="color:#888;flex-shrink:0;"></span>
-            <span class="qm-viewer-caption" style="flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"></span>
-            <a class="qm-viewer-download" style="max-width:45%;color:#7b9cfa;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"></a>
-        </div>`;
-    const stage    = overlay.querySelector(".qm-viewer-stage");
-    const prev     = overlay.querySelector(".qm-viewer-prev");
-    const next     = overlay.querySelector(".qm-viewer-next");
-    const download = overlay.querySelector(".qm-viewer-download");
+// Pinch, double-tap and drag-pan of the image image() returns inside `stage` (null for a video: nothing
+// to zoom). A swipe at 1× calls onSwipe(±1), a tap beside the image onClose(). reset() puts the zoom
+// back when the stage shows something else.
+function attachZoom(stage, { image, onSwipe, onClose }) {
     const pointers = new Map();   // pointerId -> point, relative to the stage's centre
     let view    = { scale: 1, x: 0, y: 0 };
-    let img     = null;           // the image shown; null for a video
     let gesture = null;           // { view, start: pointerId -> point, moved, multi, target }, since a finger last went down or up
     let lastTap = null;           // { time, at } of the last tap on the image, for a double-tap
-
-    const show = i => {
-        if (i < 0 || i >= items.length) return;
-        index = i;
-        const item = items[i];
-        stage.innerHTML = item.video
-            ? `<video src="${item.url}" controls autoplay loop muted playsinline style="max-width:100%;max-height:100%;"></video>`
-            : `<img src="${item.url}" alt="${esc(item.label)}" draggable="false" style="max-width:100%;max-height:100%;" onerror="this.style.display='none'">`;
-        img = item.video ? null : stage.querySelector("img");
-        view = { scale: 1, x: 0, y: 0 };
-        pointers.clear();
-        lastTap = null;
-        overlay.querySelector(".qm-viewer-count").textContent   = `${i + 1} / ${items.length}`;
-        overlay.querySelector(".qm-viewer-caption").textContent = item.caption;
-        download.href         = item.url;
-        download.download     = item.label;
-        download.textContent  = `⬇ ${item.label}`;
-        prev.style.visibility = i > 0 ? "visible" : "hidden";
-        next.style.visibility = i < items.length - 1 ? "visible" : "hidden";
-    };
-    // On window: the viewer opens over the compare view, which listens on document, and Esc must close only the viewer
-    const onKey = e => {
-        const step = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
-        if (!step && e.key !== "Escape") return;
-        e.stopPropagation();
-        e.preventDefault();
-        if (step) show(index + step);
-        else close();
-    };
-    const close = () => {
-        overlay.remove();
-        window.removeEventListener("keydown", onKey, true);
-    };
 
     const point = e => {
         const r = stage.getBoundingClientRect();
         return { x: e.clientX - r.left - r.width / 2, y: e.clientY - r.top - r.height / 2 };
     };
-    const fit   = () => ({ w: img.offsetWidth, h: img.offsetHeight });
+    const fit   = () => ({ w: image().offsetWidth, h: image().offsetHeight });
     const box   = () => ({ w: stage.clientWidth, h: stage.clientHeight });
     const apply = v => {
         view = v;
-        img.style.transform = `translate(${v.x}px, ${v.y}px) scale(${v.scale})`;
+        image().style.transform = `translate(${v.x}px, ${v.y}px) scale(${v.scale})`;
     };
     // Two quick taps on the image zoom in, or back out; a tap beside it closes (below, on "click":
     // a touch's click fires after pointerup, at whatever's still there, so closing here rather than
     // in pointerup keeps that click from reaching the element underneath once we're gone)
     const tap = (target, at) => {
-        if (target !== img) return;
+        if (target !== image()) return;
         const now = Date.now();
         if (lastTap && now - lastTap.time < 300 && Math.hypot(at.x - lastTap.at.x, at.y - lastTap.at.y) < 30) {
             lastTap = null;
@@ -2769,7 +2722,7 @@ function openViewer(items, index) {
         const from = ids.map(id => gesture.start.get(id));
         const to   = ids.map(id => pointers.get(id));
         if (to.some((p, i) => Math.hypot(p.x - from[i].x, p.y - from[i].y) > 10)) gesture.moved = true;
-        if (!img) return;
+        if (!image()) return;
         if (to.length > 1) {   // pinch: zoom by how far the fingers spread, around their midpoint
             const mid    = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
             const spread = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
@@ -2791,17 +2744,217 @@ function openViewer(items, index) {
         if (e.type === "pointercancel") return;
         const dx = end.x - start.x, dy = end.y - start.y;
         if (!gesture.moved) tap(gesture.target, end);
-        else if (!gesture.multi && view.scale === 1 && Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy)) show(index + (dx < 0 ? 1 : -1));
+        else if (onSwipe && !gesture.multi && view.scale === 1 && Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy)) onSwipe(dx < 0 ? 1 : -1);
     };
     stage.addEventListener("pointerup", lift);
     stage.addEventListener("pointercancel", lift);
-    stage.addEventListener("click", () => { if (gesture?.target === stage && !gesture.moved && !gesture.multi) close(); });
+    stage.addEventListener("click", () => { if (onClose && gesture?.target === stage && !gesture.moved && !gesture.multi) onClose(); });
+    return { reset() { view = { scale: 1, x: 0, y: 0 }; pointers.clear(); lastTap = null; } };
+}
+
+// items: [{ url, label, video, caption }], starting at items[index]
+function openViewer(items, index) {
+    hideDetailCard();
+    const overlay = document.createElement("div");
+    overlay.style.cssText = "position:fixed;inset:0;z-index:10002;background:#000;display:flex;flex-direction:column;font:13px sans-serif;color:#ddd;";
+    const nav = side => `position:absolute;top:50%;${side}:8px;transform:translateY(-50%);background:#0009;border:none;color:#fff;font-size:30px;line-height:1;width:44px;height:64px;border-radius:6px;cursor:pointer;`;
+    overlay.innerHTML = `
+        <div class="qm-viewer-stage" style="flex:1;min-height:0;overflow:hidden;display:flex;align-items:center;justify-content:center;touch-action:none;user-select:none;"></div>
+        <button class="qm-viewer-prev" title="Previous (←)" style="${nav("left")}">‹</button>
+        <button class="qm-viewer-next" title="Next (→)" style="${nav("right")}">›</button>
+        <button class="qm-viewer-close" title="Close (Esc)" style="position:absolute;top:8px;right:8px;background:#0009;border:none;color:#fff;font-size:20px;width:40px;height:40px;border-radius:6px;cursor:pointer;">✕</button>
+        <div style="display:flex;align-items:center;gap:10px;padding:8px 16px;background:#111;">
+            <span class="qm-viewer-count" style="color:#888;flex-shrink:0;"></span>
+            <span class="qm-viewer-caption" style="flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"></span>
+            <a class="qm-viewer-download" style="max-width:45%;color:#7b9cfa;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"></a>
+        </div>`;
+    const stage    = overlay.querySelector(".qm-viewer-stage");
+    const prev     = overlay.querySelector(".qm-viewer-prev");
+    const next     = overlay.querySelector(".qm-viewer-next");
+    const download = overlay.querySelector(".qm-viewer-download");
+    let img = null;   // the image shown; null for a video
+
+    const show = i => {
+        if (i < 0 || i >= items.length) return;
+        index = i;
+        const item = items[i];
+        stage.innerHTML = item.video
+            ? `<video src="${item.url}" controls autoplay loop muted playsinline style="max-width:100%;max-height:100%;"></video>`
+            : `<img src="${item.url}" alt="${esc(item.label)}" draggable="false" style="max-width:100%;max-height:100%;" onerror="this.style.display='none'">`;
+        img = item.video ? null : stage.querySelector("img");
+        zoom.reset();
+        overlay.querySelector(".qm-viewer-count").textContent   = `${i + 1} / ${items.length}`;
+        overlay.querySelector(".qm-viewer-caption").textContent = item.caption;
+        download.href         = item.url;
+        download.download     = item.label;
+        download.textContent  = `⬇ ${item.label}`;
+        prev.style.visibility = i > 0 ? "visible" : "hidden";
+        next.style.visibility = i < items.length - 1 ? "visible" : "hidden";
+    };
+    // On window: the viewer opens over the compare view, which listens on document, and Esc must close only the viewer
+    const onKey = e => {
+        const step = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+        if (!step && e.key !== "Escape") return;
+        e.stopPropagation();
+        e.preventDefault();
+        if (step) show(index + step);
+        else close();
+    };
+    const close = () => {
+        overlay.remove();
+        window.removeEventListener("keydown", onKey, true);
+    };
+
+    const zoom = attachZoom(stage, { image: () => img, onSwipe: step => show(index + step), onClose: close });
     prev.addEventListener("click", () => show(index - 1));
     next.addEventListener("click", () => show(index + 1));
     overlay.querySelector(".qm-viewer-close").addEventListener("click", close);
     window.addEventListener("keydown", onKey, true);
     document.body.appendChild(overlay);
     show(index);
+}
+
+// ---------------------------------------------------------------------------
+// Live viewer — the stage's preview full screen, above the panel and the detail card, with the
+// viewer's zoom. It keeps updating with live frames; when its run ends it stays on the last one
+// and says how the run ended, and a run that starts meanwhile takes it over. ✕ or Esc closes it.
+// It polls the queue itself while open, so it also works with the panel closed.
+// ---------------------------------------------------------------------------
+const END_LOOKUPS = 3;   // tries at a finished run's status, 1 s apart: the history records it just after the queue lets go of the run
+
+// A run's label once it has ended; status: "success", "interrupted" or "error"
+const endLabel = status => STATUS_MARKS[status]?.label ?? "Ended";
+
+// What the viewer's run becomes after a queue answer: the run that took over, the same run now ended,
+// or null for no change. run = { runId, ended }; running = the queue entry or null.
+function viewerRunStep(run, running) {
+    if (running && running[1] !== run.runId) return { runId: running[1], ended: false };
+    if (!running && !run.ended) return { runId: run.runId, ended: true };
+    return null;
+}
+
+// How a run ended ("success", "interrupted", "error"), from the history; undefined if it never shows up there
+async function runEndState(promptId) {
+    for (let i = 0; i < END_LOOKUPS; i++) {
+        if (i) await new Promise(r => setTimeout(r, 1000));
+        try {
+            const res = await api.fetchApi(`/queue_workbench/history/${encodeURIComponent(promptId)}`);
+            if (res.ok) return runResult((await res.json()).run.status).state;
+        } catch (e) { /* offline: ask again */ }
+    }
+}
+
+// An <img>'s picture as an object URL of its own. The stage keeps showing its last frame after
+// stopAnimation() has revoked the frame's URL, so that src can't be handed to another <img>.
+function copyFrame(img) {
+    const canvas  = document.createElement("canvas");
+    canvas.width  = img.naturalWidth;
+    canvas.height = img.naturalHeight;
+    canvas.getContext("2d").drawImage(img, 0, 0);
+    return new Promise(resolve => canvas.toBlob(blob => resolve(blob && URL.createObjectURL(blob))));
+}
+
+function openLiveViewer() {
+    if (liveViewer) return;
+    let run         = { runId: document.getElementById("qm-live-stage")?.dataset.promptId || null, ended: false };   // the stage's run; render() finds out whether it still runs
+    let item        = stageItem?.[1] === run.runId ? stageItem : null;
+    let outcome;                  // how the ended run ended, once the history has said
+    let copy        = null;       // the object URL of the stage's frame copied in, until a live frame replaces it
+    let copyPending = false;      // the stage's frame is being copied; any frame shown meanwhile is newer
+    let closed      = false;
+    const overlay = document.createElement("div");
+    overlay.style.cssText = "position:fixed;inset:0;z-index:10002;background:#000;display:flex;flex-direction:column;font:13px sans-serif;color:#ddd;";
+    overlay.innerHTML = `
+        <div class="qm-live-pane" style="flex:1;min-height:0;overflow:hidden;display:flex;align-items:center;justify-content:center;touch-action:none;user-select:none;">
+            <div class="qm-live-wait" style="color:#777;">waiting for preview…</div>
+            <img class="qm-live-img" alt="" draggable="false" style="display:none;max-width:100%;max-height:100%;">
+        </div>
+        <button class="qm-live-close" title="Close (Esc)" style="position:absolute;top:8px;right:8px;background:#0009;border:none;color:#fff;font-size:20px;width:40px;height:40px;border-radius:6px;cursor:pointer;">✕</button>
+        <div style="flex-shrink:0;display:flex;flex-direction:column;gap:8px;padding:10px 16px calc(10px + env(safe-area-inset-bottom));background:#111;">
+            <div class="qm-live-title" style="font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"></div>
+            ${stageProgressHtml("")}
+            <button class="qm-live-stop" style="${STAGE_STOP}width:100%;padding:14px;font-size:16px;">Interrupt</button>
+        </div>`;
+    const pane     = overlay.querySelector(".qm-live-pane");
+    const wait     = overlay.querySelector(".qm-live-wait");
+    const frameImg = overlay.querySelector(".qm-live-img");
+    const title    = overlay.querySelector(".qm-live-title");
+    const stop     = overlay.querySelector(".qm-live-stop");
+    const progress = overlay.querySelector(".qm-stage-progress");
+
+    const showFrame = (url, isCopy) => {
+        copyPending = false;
+        if (copy && copy !== url) URL.revokeObjectURL(copy);
+        copy = isCopy ? url : null;
+        if (url) frameImg.src = url;
+        else frameImg.removeAttribute("src");
+        frameImg.style.display = url ? "block" : "none";
+        wait.style.display     = url ? "none" : "flex";
+    };
+    const paint = running => {
+        const name = item && workflowName(item);
+        title.textContent = `● ${run.ended ? endLabel(outcome) : "Live"} · ${shortId(run.runId)}${name ? ` · ${name}` : ""}`;
+        title.style.color = run.ended ? (STATUS_MARKS[outcome]?.color ?? "#888") : "#c9b8ff";
+        stop.disabled      = run.ended;
+        stop.style.opacity = run.ended ? "0.4" : "1";
+        showProgress(progress, running ? runningProgress(estimates, running) : null);
+    };
+    const render = () => {
+        const running = (queueData.queue_running || [])[0] || null;
+        const step    = viewerRunStep(run, running);
+        if (step) {
+            run     = step;
+            outcome = undefined;
+            if (step.ended) {
+                runEndState(step.runId).then(state => {
+                    if (closed || run.runId !== step.runId) return;   // gone, or another run took over
+                    outcome = state;
+                    paint(null);
+                });
+            } else {
+                showFrame(null);   // the new run starts on the placeholder, unzoomed
+                zoom.reset();
+            }
+        }
+        if (running && running[1] === run.runId) item = running;
+        paint(running);
+    };
+    const onKey = e => {
+        if (e.key !== "Escape") return;
+        e.stopPropagation();
+        e.preventDefault();
+        close();
+    };
+    const close = () => {
+        closed = true;
+        overlay.remove();
+        window.removeEventListener("keydown", onKey, true);
+        if (copy) URL.revokeObjectURL(copy);
+        liveViewer     = null;
+        liveViewerOpen = false;
+        if (!panelOpen) stopPolling();
+    };
+
+    const zoom = attachZoom(pane, { image: () => frameImg });
+    stop.addEventListener("click", () => window._qmInterrupt(run.runId));
+    overlay.querySelector(".qm-live-close").addEventListener("click", close);
+    window.addEventListener("keydown", onKey, true);
+    document.body.appendChild(overlay);
+
+    // The stage's current frame goes in until the next live one; a run that has just ended has no more
+    const shown = document.getElementById("qm-stage-img");
+    copyPending = !!(shown?.complete && shown.naturalWidth);
+    liveViewer     = { frame: url => showFrame(url, false), render };
+    liveViewerOpen = true;
+    startPolling();
+    if (isGenerating) startPreviewPolling(0);
+    render();
+    if (copyPending) {
+        copyFrame(shown).then(url => {
+            if (url && copyPending && !closed) showFrame(url, true);
+            else if (url) URL.revokeObjectURL(url);
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3237,7 +3390,7 @@ function endTouchDrag() {
 async function refreshQueue() {
     try {
         // The estimates alongside, so rows and their start times are of the same moment
-        const [data] = await Promise.all([fetchQueue(), refreshFreeze(), panelOpen ? refreshEstimates() : null]);
+        const [data] = await Promise.all([fetchQueue(), refreshFreeze(), panelOpen || liveViewerOpen ? refreshEstimates() : null]);
         queueData = data;
         const hasRunning = (queueData.queue_running || []).length > 0;
         if (panelOpen) trackStageRun((queueData.queue_running || [])[0] || null);   // an answer that lands after the panel closed must not start tracking again
@@ -3252,6 +3405,7 @@ async function refreshQueue() {
         }
         renderQueue();
         if (panelOpen) renderLiveStage();
+        liveViewer?.render();
     } catch (e) {
         console.warn("[QueueWorkbench] Failed to fetch queue:", e);
     }
@@ -3285,7 +3439,7 @@ function togglePanel() {
         if (activeTab === "history") refreshHistoryWorkflows();
         Promise.all([refreshWorkflowNames(), probeEditSupport()]).then(() => { renderQueue(); renderSaved(); renderHistory(); });
     } else {
-        stopPolling();
+        if (!liveViewerOpen) stopPolling();   // an open live viewer keeps following the queue
         resetLiveStage();
         hideDetailCard();
         leaveComparePick();

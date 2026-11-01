@@ -55,8 +55,11 @@ runs of the same workflow apart, and fix a queued run without re-queueing it.
   of the workflow's last five successful runs with the same time settings (steps,
   frames, duration, size, FPS, batch size), else of any of its runs; a workflow
   that never finished has none yet.
-- **Live preview everywhere.** The running row shows the sampler preview, also
-  on devices that didn't queue the run (e.g. your phone on the same server).
+- **Live stage.** While a run goes, its preview sits pinned above the tabs, also
+  on devices that didn't queue it (e.g. your phone on the same server) and for
+  runs queued by timers or scripts, with progress, time left and a big
+  *Interrupt*. Tap the preview to see it full screen and pinch-zoom. See
+  [Live stage](#live-stage).
 - **Optional push notification** via [ntfy](https://ntfy.sh) when a generation
   finishes, with the result attached.
 
@@ -128,6 +131,8 @@ red banner at the top tells you so.
 | Restore after a restart | *Saved from previous session* section: restore one or all, or discard |
 | See finished runs | *History* tab; *Show more* loads older ones |
 | See finished runs as a gallery | ▦ in the *History* tab's filter bar (☰ for the list again). Tap a tile to see its outputs full screen: swipe or ‹ › / ← → between them, pinch or double-tap to zoom, ⬇ to download, Esc or a tap beside the image to close. |
+| Watch the running job | The live stage above the tabs. **▾** collapses it to a slim bar (remembered per device); **Interrupt** stops the run it shows. |
+| Watch it full screen | Tap the preview in the live stage: pinch or double-tap to zoom, drag to pan, ✕ or Esc to close |
 | Compare two finished runs | *⇄ Compare…* in a run's detail card, then tap the other run (Esc or *Cancel* to stop), or *⇄ vs previous* for the run of the same workflow before it |
 | Run a finished run again | ⤴ on its history row (same seed) |
 | Run a finished run with new seeds | *🎲 New seed* in its detail card, or *🎲 ×* next to a number (1–20) for that many variations. They go to the end of the queue. |
@@ -135,6 +140,39 @@ red banner at the top tells you so.
 | Remove a run from the history | ✕ on its history row (output files stay) |
 | Find a finished run | Filters at the top of the *History* tab: status, workflow, and a search over prompts and workflow names. They cover every stored run, not just the loaded ones. |
 | Keep a run for good | ☆ on its history row (★ = pinned). Pinned runs are never trimmed and don't count toward the 200. |
+
+### Live stage
+
+While a run goes, the panel pins its preview between the header and the
+*Queue* / *History* tabs. It appears for every run, whichever device or timer
+queued it, stays on both tabs, and goes away a moment after the run ends.
+
+- The top line reads `● Live · <run id> · <workflow name>`. **▾** collapses the
+  stage to a slim bar with the progress and a small *Interrupt*; the choice is
+  remembered on that device.
+- Under the preview: a progress bar with the time left (from the estimates),
+  or the current node and step, and a full-width **Interrupt** that stops the
+  run shown. Previews of video workflows animate.
+- **Tap the preview for the full-screen view.** It keeps updating live and zooms
+  like the gallery viewer (pinch or double-tap, drag to pan). Progress and a big
+  *Interrupt* sit at the bottom, and it also works when the panel closes under
+  it. When the run ends it stays on the last frame and its label changes to
+  *Finished*, *Interrupted* or *Failed*, so a zoomed-in look isn't taken away;
+  a run that starts meanwhile takes it over. ✕ or Esc closes it.
+
+### Sharp previews
+
+By default ComfyUI shows a blurry latent preview. For sharp ones, start ComfyUI
+with `--preview-method taesd` (or set the frontend's *Live preview method* to
+`taesd`; `default` follows the launch option) and put the matching TAE decoders
+in `models/vae_approx`. ComfyUI picks the decoder from the model's latent
+format by file name, so keep the original file names. A model without its
+decoder in that folder falls back to the blurry preview and logs a warning.
+Restart ComfyUI after changing the launch option.
+
+Video Helper Suite's animated previews need a fix to work with video TAE
+decoders. Until VHS has one, turn its animated previews off if runs fail with
+a sharp preview method.
 
 ### How editing works
 

@@ -9,11 +9,14 @@ const fake = () => new Proxy(function () {}, {
 globalThis.window   = { matchMedia: () => ({ matches: true }), innerWidth: 1000, addEventListener() {} };
 globalThis.document = { hidden: false, getElementById: () => null, addEventListener() {}, removeEventListener() {},
                         createElement: () => fake(), body: { appendChild() {} }, querySelector: () => null, querySelectorAll: () => [] };
+globalThis.localStorage = { getItem: () => null, setItem() {} };
 const api = { addEventListener() {} };
 // The poll's timers run at once, so a test doesn't wait out the 500 ms between polls
 const soon = (fn) => globalThis.setTimeout(fn, 0);
-const { previewImage, shouldPollFrames, stageModel, collapsedPref, setCollapsedPref, interruptRun, STAGE_COLLAPSED_KEY, stageRuns, polling } = new Function("app", "api", "setTimeout", src + `
-return { previewImage, shouldPollFrames, stageModel, collapsedPref, setCollapsedPref, interruptRun, STAGE_COLLAPSED_KEY, stageRuns: {
+const { previewImage, shouldPollFrames, stageModel, collapsedPref, setCollapsedPref, interruptRun, STAGE_COLLAPSED_KEY, endLabel, viewerRunStep,
+        openLiveViewer, setLiveFrame, createLiveStage, viewer, stageRuns, polling } = new Function("app", "api", "setTimeout", src + `
+return { previewImage, shouldPollFrames, stageModel, collapsedPref, setCollapsedPref, interruptRun, STAGE_COLLAPSED_KEY, endLabel, viewerRunStep,
+    openLiveViewer, setLiveFrame, createLiveStage, viewer: { open: () => liveViewerOpen, refreshing: () => !!pollTimer }, stageRuns: {
     track: trackStageRun, last: () => lastRun, id: () => stageRunId, reset: resetLiveStage,
     render: renderLiveStage, refresh: refreshQueue, setQueue(q) { queueData = q; },
 }, polling: {
@@ -321,6 +324,347 @@ test("an answer to a poll that was stopped meanwhile starts no animation", async
         assert.equal(polling.animFrames().length, 0, `stopped while the ${slow} was out`);
         polling.setState({ isGenerating: false, panelOpen: true });
     }
+});
+
+test("a run that ends is labelled by how it ended, anything unknown as ended", () => {
+    assert.equal(endLabel("success"), "Finished");
+    assert.equal(endLabel("interrupted"), "Interrupted");
+    assert.equal(endLabel("error"), "Failed");
+    assert.equal(endLabel(undefined), "Ended");
+    assert.equal(endLabel(null), "Ended");
+    assert.equal(endLabel("whatever"), "Ended");
+});
+
+test("the live viewer follows the queue: a new run takes over, an empty queue ends the run, anything else changes nothing", () => {
+    const live = { runId: running[1], ended: false };
+    assert.equal(viewerRunStep(live, running), null);
+    assert.deepEqual(viewerRunStep(live, next), { runId: next[1], ended: false });
+    assert.deepEqual(viewerRunStep(live, null), { runId: running[1], ended: true });
+    const over = { runId: running[1], ended: true };
+    assert.equal(viewerRunStep(over, null), null, "an ended run ends once");
+    assert.deepEqual(viewerRunStep(over, next), { runId: next[1], ended: false });
+});
+
+test("a panel closed inside the grace period isn't brought back by the grace timer", async () => {
+    const dom = fakeDom();
+    await withDom(dom, async () => {
+        polling.setState({ isGenerating: true, panelOpen: true });
+        stageRuns.setQueue(queueOf(running));
+        stageRuns.track(running);
+        stageRuns.render();
+        stageRuns.setQueue(queueOf());
+        stageRuns.track(null);   // the run ended: the timer that takes the stage away is on its way
+        polling.setState({ isGenerating: false, panelOpen: false });
+        stageRuns.reset();       // the panel closes before it fires
+        stageRuns.setQueue(queueOf(next));   // the queue the panel last saw names the next run
+        await new Promise(r => setTimeout(r, 10));
+        assert.equal(dom["qm-live-stage"].style.display, "none", "no stale Live for the next run");
+        assert.equal(dom["qm-queue-view"].style.flexShrink, "");
+    });
+});
+
+// Enough of an element for the live viewer: it keeps its listeners, hands out one stand-in per selector
+function stubElement() {
+    return {
+        style: {}, dataset: {}, listeners: {}, found: {}, removed: false, textContent: "", disabled: false, offsetWidth: 400, offsetHeight: 300, clientWidth: 400, clientHeight: 300,
+        set innerHTML(html) { this.html = html; },
+        addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); },
+        querySelector(sel) { return this.found[sel] ??= stubElement(); },
+        querySelectorAll(sel) { return [this.querySelector(sel)]; },
+        removeAttribute(name) { delete this[name]; },
+        getBoundingClientRect: () => ({ left: 0, top: 0, width: 400, height: 300 }),
+        setPointerCapture() {},
+        remove() { this.removed = true; },
+    };
+}
+const keys = new Set();
+const press = (key) => [...keys].forEach(fn => fn({ key, stopPropagation() {}, preventDefault() {} }));
+
+// A page where the live viewer can open: the stage in the panel, the viewer's overlay appended to the body
+async function withViewer(fn, { stage = {} } = {}) {
+    const dom = fakeDom();
+    Object.assign(dom["qm-stage-img"], stage);
+    const overlays = [];
+    const real = { create: document.createElement, append: document.body.appendChild, add: window.addEventListener, remove: window.removeEventListener };
+    document.createElement      = () => stubElement();
+    document.body.appendChild   = (el) => overlays.push(el);
+    window.addEventListener     = (type, fn) => { if (type === "keydown") keys.add(fn); };
+    window.removeEventListener  = (type, fn) => { if (type === "keydown") keys.delete(fn); };
+    const frames = { fetched: 0 };
+    globalThis.fetch = async () => { frames.fetched++; return { ok: false, status: 404 }; };
+    api.fetchApi = async (url) => ({ ok: true, json: async () => url === "/queue" ? stageRuns.queue() : { paused: false, editing: [] } });
+    const queue = Object.assign([], { set(...items) { this.length = 0; this.push(...items); stageRuns.setQueue(queueOf(...items)); } });
+    stageRuns.queue = () => queueOf(...queue);
+    try {
+        await withDom(dom, () => fn({ dom, overlays, frames, queue, view: () => overlays.at(-1) }));
+    } finally {
+        press("Escape");
+        document.createElement = real.create; document.body.appendChild = real.append;
+        window.addEventListener = real.add; window.removeEventListener = real.remove;
+    }
+}
+const settle = (ms = 20) => new Promise(r => setTimeout(r, ms));
+const frameOf = (view) => view.found[".qm-live-img"];
+
+test("the stage's preview opens the live viewer", async () => {
+    await withViewer(async ({ overlays }) => {
+        const stage = createLiveStage();
+        assert.equal(stage.found["#qm-stage-img"].listeners.click[0], openLiveViewer);
+        assert.equal(overlays.length, 0);
+    });
+});
+
+test("opening the viewer with the panel closed fetches the queue and the frames; closing it stops both", async () => {
+    await withViewer(async ({ dom, overlays, frames, queue }) => {
+        queue.set(running);
+        dom["qm-live-stage"].dataset.promptId = running[1];
+        polling.setState({ isGenerating: true, panelOpen: false });
+        openLiveViewer();
+        assert.equal(overlays.length, 1);
+        assert.equal(viewer.open(), true);
+        assert.equal(viewer.refreshing(), true, "the queue keeps being polled with the panel closed");
+        assert.equal(keys.size, 1);
+        await settle();
+        assert.ok(frames.fetched > 0, "the frames poll was started with the viewer");
+        press("Escape");
+        assert.equal(overlays[0].removed, true);
+        assert.equal(viewer.open(), false);
+        assert.equal(viewer.refreshing(), false, "nothing keeps polling for a viewer that is gone");
+        assert.equal(keys.size, 0);
+        await settle(30);
+        const after = frames.fetched;
+        await settle(30);
+        assert.equal(frames.fetched, after, "the frames poll ended itself");
+    });
+});
+
+test("the viewer stays polling while the panel is open and closes under it, and ✕ closes it", async () => {
+    await withViewer(async ({ dom, overlays, queue, view }) => {
+        queue.set(running);
+        dom["qm-live-stage"].dataset.promptId = running[1];
+        polling.setState({ isGenerating: true, panelOpen: true });
+        openLiveViewer();
+        openLiveViewer();
+        assert.equal(overlays.length, 1, "a second tap opens no second viewer");
+        view().found[".qm-live-close"].listeners.click[0]();
+        assert.equal(overlays[0].removed, true);
+        assert.equal(viewer.refreshing(), true, "the panel is open: its own poll goes on");
+    });
+});
+
+test("live frames reach the viewer; clearing the stage leaves its last frame", async () => {
+    await withViewer(async ({ dom, queue, view }) => {
+        queue.set(running);
+        dom["qm-live-stage"].dataset.promptId = running[1];
+        polling.setState({ isGenerating: true, panelOpen: false });
+        openLiveViewer();
+        assert.notEqual(frameOf(view()).style.display, "block");
+        assert.notEqual(view().found[".qm-live-wait"].style.display, "none", "waiting for the first frame");
+        setLiveFrame("blob:one");
+        assert.equal(frameOf(view()).src, "blob:one");
+        assert.equal(frameOf(view()).style.display, "block");
+        assert.equal(view().found[".qm-live-wait"].style.display, "none");
+        setLiveFrame(null);
+        assert.equal(frameOf(view()).src, "blob:one", "the stage going away doesn't empty the viewer");
+        assert.equal(frameOf(view()).style.display, "block");
+    });
+});
+
+test("opened in the grace period, the viewer copies the stage's frame, which outlives its blob URL", async () => {
+    const revoked = [];
+    const realRevoke = URL.revokeObjectURL;
+    URL.revokeObjectURL = (url) => { revoked.push(url); };
+    try {
+        await withViewer(async ({ dom, view }) => {
+            document.createElement = (tag) => {
+                const el = stubElement();
+                if (tag === "canvas") {
+                    el.getContext = () => ({ drawImage(img, x, y) { el.drawn = img; } });
+                    el.toBlob = (done) => queueMicrotask(() => done(new Blob(["frame"])));
+                }
+                return el;
+            };
+            dom["qm-live-stage"].dataset.promptId = running[1];
+            dom["qm-stage-img"].src = "blob:revoked";
+            polling.setState({ isGenerating: false, panelOpen: true });
+            openLiveViewer();
+            await settle();
+            const copy = frameOf(view()).src;
+            assert.match(copy, /^blob:/);
+            assert.notEqual(copy, "blob:revoked", "a revoked URL would show a broken image");
+            assert.equal(frameOf(view()).style.display, "block");
+            setLiveFrame("blob:live");
+            assert.equal(frameOf(view()).src, "blob:live");
+            assert.ok(revoked.includes(copy), "the copy is let go once a live frame replaces it");
+        }, { stage: { complete: true, naturalWidth: 640, naturalHeight: 480 } });
+    } finally { URL.revokeObjectURL = realRevoke; }
+});
+
+test("the stage's frame isn't copied into a viewer that has moved on to the next run", async () => {
+    await withViewer(async ({ dom, queue, view }) => {
+        document.createElement = (tag) => {
+            const el = stubElement();
+            if (tag === "canvas") {
+                el.getContext = () => ({ drawImage() {} });
+                el.toBlob = (done) => queueMicrotask(() => done(new Blob(["frame"])));
+            }
+            return el;
+        };
+        dom["qm-live-stage"].dataset.promptId = running[1];   // the stage still shows the run before
+        queue.set(next);
+        polling.setState({ isGenerating: true, panelOpen: true });
+        openLiveViewer();
+        await settle();
+        assert.match(view().found[".qm-live-title"].textContent, new RegExp(`^● Live · ${next[1].slice(0, 8)}`));
+        assert.notEqual(frameOf(view()).style.display, "block", "the old run's picture isn't the new run's");
+    }, { stage: { complete: true, naturalWidth: 640, naturalHeight: 480 } });
+});
+
+test("a stage without a frame gives the viewer none to copy, and a live frame beats a slow copy", async () => {
+    await withViewer(async ({ dom, view }) => {
+        document.createElement = (tag) => {
+            const el = stubElement();
+            if (tag === "canvas") {
+                el.getContext = () => ({ drawImage() {} });
+                el.toBlob = (done) => setTimeout(() => done(new Blob(["frame"])), 5);
+            }
+            return el;
+        };
+        dom["qm-live-stage"].dataset.promptId = running[1];
+        polling.setState({ isGenerating: true, panelOpen: true });
+        openLiveViewer();
+        setLiveFrame("blob:live");
+        await settle();
+        assert.equal(frameOf(view()).src, "blob:live", "the copy came too late");
+    }, { stage: { complete: true, naturalWidth: 640, naturalHeight: 480 } });
+    await withViewer(async ({ dom, view }) => {
+        dom["qm-live-stage"].dataset.promptId = running[1];
+        polling.setState({ isGenerating: true, panelOpen: true });
+        openLiveViewer();
+        await settle();
+        assert.notEqual(frameOf(view()).style.display, "block");
+    });
+});
+
+const endedWith = (status_str, ...types) => ({ run: { status: { status_str, messages: types.map(t => [t, { timestamp: 1 }]) } } });
+// The queue is empty once the run is over: the viewer notices on the next refresh
+async function runOver(queue, how) {
+    queue.set();
+    api.fetchApi = async (url) => url === "/queue" ? { ok: true, json: async () => queueOf() }
+        : url.startsWith("/queue_workbench/history/") ? how(url)
+        : { ok: true, json: async () => ({ paused: false, editing: [] }) };
+    polling.setState({ isGenerating: true, panelOpen: true });
+    await stageRuns.refresh();
+    await settle();
+}
+
+test("when the run ends, the viewer stays on its last frame and says how it ended", async () => {
+    for (const [answer, label] of [
+        [endedWith("success", "execution_success"), "Finished"],
+        [endedWith("error", "execution_error"), "Failed"],
+        [endedWith("error", "execution_interrupted"), "Interrupted"],
+    ]) {
+        await withViewer(async ({ dom, queue, view }) => {
+            queue.set(running);
+            dom["qm-live-stage"].dataset.promptId = running[1];
+            polling.setState({ isGenerating: true, panelOpen: true });
+            openLiveViewer();
+            setLiveFrame("blob:last");
+            assert.match(view().found[".qm-live-title"].textContent, /^● Live · /);
+            const asked = [];
+            await runOver(queue, (url) => { asked.push(url); return { ok: true, json: async () => answer }; });
+            assert.equal(asked[0], `/queue_workbench/history/${running[1]}`);
+            assert.match(view().found[".qm-live-title"].textContent, new RegExp(`^● ${label} · `));
+            assert.equal(frameOf(view()).src, "blob:last");
+            assert.equal(view().found[".qm-live-stop"].disabled, true, "nothing left to interrupt");
+            assert.equal(view().removed, false, "it stays open");
+        });
+    }
+});
+
+test("a run the history doesn't have yet is asked for again; one it never has is just ended", async () => {
+    await withViewer(async ({ dom, queue, view }) => {
+        queue.set(running);
+        dom["qm-live-stage"].dataset.promptId = running[1];
+        polling.setState({ isGenerating: true, panelOpen: true });
+        openLiveViewer();
+        let asked = 0;
+        await runOver(queue, () => ++asked < 3 ? { ok: false, status: 404 } : { ok: true, json: async () => endedWith("success", "execution_success") });
+        assert.equal(asked, 3);
+        assert.match(view().found[".qm-live-title"].textContent, /^● Finished · /);
+    });
+    await withViewer(async ({ dom, queue, view }) => {
+        queue.set(running);
+        dom["qm-live-stage"].dataset.promptId = running[1];
+        polling.setState({ isGenerating: true, panelOpen: true });
+        openLiveViewer();
+        let asked = 0;
+        await runOver(queue, () => { asked++; return { ok: false, status: 404 }; });
+        assert.equal(asked, 3, "it gives up after a few tries");
+        assert.match(view().found[".qm-live-title"].textContent, /^● Ended · /);
+    });
+});
+
+test("opened in the grace period, the viewer shows how the run ended right away", async () => {
+    await withViewer(async ({ dom, view }) => {
+        dom["qm-live-stage"].dataset.promptId = running[1];
+        polling.setState({ isGenerating: false, panelOpen: true });
+        stageRuns.setQueue(queueOf());
+        api.fetchApi = async (url) => ({ ok: true, json: async () => url.startsWith("/queue_workbench/history/") ? endedWith("error", "execution_error") : url === "/queue" ? queueOf() : { paused: false, editing: [] } });
+        openLiveViewer();
+        await settle();
+        assert.match(view().found[".qm-live-title"].textContent, /^● Failed · /);
+        assert.equal(view().found[".qm-live-stop"].disabled, true);
+    });
+});
+
+test("a run that starts while the viewer is open takes it over: new label, empty frame, Interrupt for the new run", async () => {
+    await withViewer(async ({ dom, queue, view }) => {
+        queue.set(running);
+        dom["qm-live-stage"].dataset.promptId = running[1];
+        polling.setState({ isGenerating: true, panelOpen: true });
+        openLiveViewer();
+        setLiveFrame("blob:old");
+        await runOver(queue, () => ({ ok: true, json: async () => endedWith("success", "execution_success") }));
+        assert.match(view().found[".qm-live-title"].textContent, /^● Finished · /);
+        queue.set(next);
+        api.fetchApi = async (url) => ({ ok: true, json: async () => url === "/queue" ? queueOf(next) : { paused: false, editing: [] } });
+        await stageRuns.refresh();
+        assert.equal(view().found[".qm-live-title"].textContent, `● Live · ${next[1].slice(0, 8)}…`);
+        assert.equal(frameOf(view()).style.display, "none", "the old run's frame is gone");
+        assert.notEqual(view().found[".qm-live-wait"].style.display, "none");
+        assert.equal(view().found[".qm-live-stop"].disabled, false);
+        const stopped = [];
+        const realInterrupt = window._qmInterrupt;
+        window._qmInterrupt = async (id) => { stopped.push(id); };
+        view().found[".qm-live-stop"].listeners.click[0]();
+        window._qmInterrupt = realInterrupt;
+        assert.deepEqual(stopped, [next[1]]);
+        setLiveFrame("blob:new");
+        assert.equal(frameOf(view()).src, "blob:new");
+    });
+});
+
+test("the viewer zooms like the gallery's: a double-tap on the frame zooms in, and the next frame keeps the zoom", async () => {
+    await withViewer(async ({ dom, queue, view }) => {
+        queue.set(running);
+        dom["qm-live-stage"].dataset.promptId = running[1];
+        polling.setState({ isGenerating: true, panelOpen: false });
+        openLiveViewer();
+        setLiveFrame("blob:one");
+        const stage = view().found[".qm-live-pane"];
+        const img   = frameOf(view());
+        const tap = () => {
+            stage.listeners.pointerdown[0]({ pointerId: 1, target: img, clientX: 200, clientY: 150 });
+            stage.listeners.pointerup[0]({ pointerId: 1, type: "pointerup", clientX: 200, clientY: 150 });
+        };
+        tap(); tap();
+        assert.match(img.style.transform, /scale\(2\.5\)/);
+        setLiveFrame("blob:two");
+        assert.match(img.style.transform, /scale\(2\.5\)/, "a live frame doesn't reset the zoom");
+        stage.listeners.click[0]();
+        assert.equal(view().removed, false, "a tap on the black doesn't close a live view");
+    });
 });
 
 let failed = 0;

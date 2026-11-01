@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Live stage: the running job's preview is pinned above the *Queue* / *History* tabs, on every device and for runs queued by timers or scripts too, with a progress bar, the time left and a big *Interrupt* (which stops that run only). **▾** collapses it to a slim bar, remembered per device. It replaces the small preview on the running row.
+- Tap the preview for a full-screen live view: it keeps updating, zooms like the gallery viewer (pinch, double-tap, drag) and has progress and a big *Interrupt* at the bottom. When the run ends it stays on the last frame and says *Finished*, *Interrupted* or *Failed*; a run that starts meanwhile takes it over. ✕ or Esc closes it, and it keeps working if the panel closes under it.
+- Other devices ask for frames only while the panel or the full-screen view is open and download them only when they changed. The server keeps at most 50 frames per step.
+- Previews from core ComfyUI (not only from Video Helper Suite and the WanVideo wrapper) now reach other devices, including for runs queued by scripts.
+- README: how to get sharp previews (`--preview-method taesd` plus the TAE decoders in `models/vae_approx`).
+
 ## 1.2.0
 
 - Notifications: the *Open in browser* button is now *Save*. It downloads the finished file to the phone (its `Download` folder) instead of showing it in a browser tab, and clears the notification.
