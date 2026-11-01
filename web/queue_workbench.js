@@ -32,6 +32,7 @@ function qmCheckBuild() {
 let freezeState    = { paused: false, editing: [] };   // /queue_workbench/freeze: Pause, and the runs being edited
 const isFrozen     = () => freezeState.paused || freezeState.editing.length > 0;
 let panelOpen      = false;
+let liveViewerOpen = false;  // true while the live viewer is open; it keeps the frames polled with the panel closed
 let pollTimer      = null;
 let queueData      = { queue_running: [], queue_pending: [] };
 let livePreviewUrl = null;   // current object URL for the latest preview frame
@@ -3145,6 +3146,7 @@ function togglePanel() {
     }
     if (panelOpen) {
         startPolling();
+        if (isGenerating) startPreviewPolling(0);   // a poll that ended while the panel was closed
         refreshSaved();   // refresh the previous-session backlog when opened
         if (activeTab === "history") refreshHistoryWorkflows();
         Promise.all([refreshWorkflowNames(), probeEditSupport()]).then(() => { renderQueue(); renderSaved(); renderHistory(); });
@@ -3371,31 +3373,44 @@ function handlePreviewMessage(event) {
     }
 }
 
-function processPreviewBuffer(buf) {
-    if (buf.byteLength < 8) {
-        console.warn("[QueueWorkbench] buffer too small:", buf.byteLength);
-        return;
-    }
+function imageMimeAt(bytes, i) {
+    if (bytes[i] === 0xFF && bytes[i + 1] === 0xD8) return "image/jpeg";
+    if (bytes[i] === 0x89 && bytes[i + 1] === 0x50) return "image/png";
+    return null;
+}
 
-    const view    = new DataView(buf);
-    const msgType = view.getInt32(0);
-    if (msgType !== 1 && msgType !== 2) return;
+// Where the image starts in a binary preview message, and what it is; null for any other message.
+// Types 1 and 2 put a short header in front of it. Type 4 puts JSON metadata there: its length is the
+// uint32 at bytes 4-7, and it can run past any fixed scan window.
+function previewImage(buf) {
+    if (buf.byteLength < 8) return null;
+    const bytes = new Uint8Array(buf);
+    const view  = new DataView(buf);
+    const type  = view.getInt32(0);
+    if (type === 1 || type === 2) {
+        for (let i = 0; i < Math.min(64, bytes.length - 1); i++) {
+            const mime = imageMimeAt(bytes, i);
+            if (mime) return { offset: i, mime };
+        }
+    } else if (type === 4) {
+        const offset = 8 + view.getUint32(4);
+        if (offset >= bytes.length) return null;
+        let mime;
+        try { mime = JSON.parse(new TextDecoder().decode(bytes.subarray(8, offset))).image_type; } catch { /* the image names its own type */ }
+        mime = mime || imageMimeAt(bytes, offset);
+        if (mime) return { offset, mime };
+    }
+    return null;
+}
+
+function processPreviewBuffer(buf) {
+    const image = previewImage(buf);
+    if (!image) return;
 
     wsFramesReceived++;
 
-    let offset = -1;
-    const bytes = new Uint8Array(buf);
-    for (let i = 0; i < Math.min(64, bytes.length - 1); i++) {
-        const isJpeg = bytes[i] === 0xFF && bytes[i+1] === 0xD8;
-        const isPng  = bytes[i] === 0x89 && bytes[i+1] === 0x50;
-        if (isJpeg || isPng) { offset = i; break; }
-    }
-    if (offset === -1) return;
-
-    const imageData = buf.slice(offset);
-    const mimeType  = msgType === 2 ? "image/png" : "image/jpeg";
-    const blob      = new Blob([imageData], { type: mimeType });
-    const url       = URL.createObjectURL(blob);
+    const blob = new Blob([buf.slice(image.offset)], { type: image.mime });
+    const url  = URL.createObjectURL(blob);
 
     frameBuffer.push(url);
 
@@ -3481,6 +3496,8 @@ let wsFramesReceived  = 0;  // count of WS preview frames received this job
 let previewPollTimer  = null;
 let lastPollUrl       = null;
 let lastStepId        = -1;   // track which step we last animated
+let lastFrameCount    = 0;    // ...and how many of its frames
+let lastFrameVersion  = null; // version of the last answer; the next poll asks only for newer frames
 let pollFrameUrls     = [];   // blob URLs for current polled step
 
 function base64ToUrl(b64) {
@@ -3490,12 +3507,22 @@ function base64ToUrl(b64) {
     return URL.createObjectURL(new Blob([bytes], { type: "image/jpeg" }));
 }
 
-function startPreviewPolling() {
+// Frames are only worth fetching while someone is looking at them
+function shouldPollFrames({ isGenerating, panelOpen, viewerOpen, hidden }) {
+    return isGenerating && (panelOpen || viewerOpen) && !hidden;
+}
+
+// The first poll waits a moment, so a submitting client's own WS frames can show up first
+function startPreviewPolling(firstDelay = 2000) {
     if (previewPollTimer) return;
     let consecutive404s = 0;
 
     previewPollTimer = setTimeout(async function poll() {
-        if (!isGenerating) return;
+        const tick = previewPollTimer;
+        if (!shouldPollFrames({ isGenerating, panelOpen, viewerOpen: liveViewerOpen, hidden: document.hidden })) {
+            previewPollTimer = null;   // started again by opening the panel or viewer, or by the page becoming visible
+            return;
+        }
 
         // If WS frames are arriving we're the submitting client — no need to poll
         if (wsFramesReceived > 5) {
@@ -3505,19 +3532,24 @@ function startPreviewPolling() {
 
         const interval = consecutive404s > 5 ? 1000 : 500;
         try {
-            const res = await fetch(`/queue_workbench/frames?t=${Date.now()}`);
+            const since = lastFrameVersion === null ? "" : `since=${lastFrameVersion}&`;
+            const res = await fetch(`/queue_workbench/frames?${since}t=${Date.now()}`);
             if (res.ok) {
                 consecutive404s = 0;
-                const data = await res.json();
+                if (res.status !== 204) {   // 204: nothing new since that version
+                    const data = await res.json();
+                    lastFrameVersion = data.version;
 
-                if (data.step_id !== lastStepId && data.frames?.length > 0) {
-                    lastStepId = data.step_id;
+                    if ((data.step_id !== lastStepId || data.count !== lastFrameCount) && data.frames?.length > 0) {
+                        lastStepId     = data.step_id;
+                        lastFrameCount = data.count;
 
-                    // Revoke old poll frame URLs
-                    pollFrameUrls.forEach(u => URL.revokeObjectURL(u));
-                    pollFrameUrls = data.frames.map(b64 => base64ToUrl(b64));
+                        // Revoke old poll frame URLs
+                        pollFrameUrls.forEach(u => URL.revokeObjectURL(u));
+                        pollFrameUrls = data.frames.map(b64 => base64ToUrl(b64));
 
-                    startAnimation([...pollFrameUrls]);
+                        startAnimation([...pollFrameUrls]);
+                    }
                 }
             } else {
                 consecutive404s++;
@@ -3526,18 +3558,20 @@ function startPreviewPolling() {
             console.error("[QueueWorkbench] fetch error:", e);
             consecutive404s++;
         }
-        if (isGenerating) {
+        if (previewPollTimer === tick) {   // not stopped, or restarted, while the fetch was out
             previewPollTimer = setTimeout(poll, interval);
         }
-    }, 2000);
+    }, firstDelay);
 }
 
 function stopPreviewPolling() {
     if (previewPollTimer) { clearTimeout(previewPollTimer); previewPollTimer = null; }
     if (lastPollUrl) { URL.revokeObjectURL(lastPollUrl); lastPollUrl = null; }
     pollFrameUrls.forEach(u => URL.revokeObjectURL(u));
-    pollFrameUrls = [];
-    lastStepId    = -1;
+    pollFrameUrls    = [];
+    lastStepId       = -1;
+    lastFrameCount   = 0;
+    lastFrameVersion = null;
 }
 
 // Poll-based animation — updates img src directly from endpoint, no blob URLs
@@ -3607,6 +3641,7 @@ app.registerExtension({
         // Badge while the panel is closed; while it is open refreshQueue fetches both
         refreshFreeze().then(refreshEstimates);
         setInterval(() => { if (!panelOpen) refreshFreeze().then(refreshEstimates); }, ESTIMATES_CLOSED_MS);
+        document.addEventListener("visibilitychange", () => { if (!document.hidden && isGenerating) startPreviewPolling(0); });
         // Leaving the page ends its edits, so the queue goes on (sendBeacon survives the unload)
         window.addEventListener("pagehide", () => {
             for (const s of editSessions.values()) {
