@@ -82,6 +82,7 @@ class LiveFrames:
         self._step_id = 0                           # increments each time a new step starts
         self._version = int(clock() * 1000)         # changes with every kept frame, even across restarts
         self._last_frame_time = 0.0
+        self._prompt_id = None                      # the run the frames belong to
         self._lock = threading.Lock()               # send_sync runs on the sampler thread
 
     @property
@@ -102,16 +103,23 @@ class LiveFrames:
         now = self._clock()
         with self._lock:
             if now - self._last_frame_time > self._step_gap_s and self._frames:   # gap in frames = new step
-                self._frames.clear()
-                self._step_id += 1
+                self._clear_locked()
             self._last_frame_time = now
             self._frames.append(frame)
             self._version += 1
         return True
 
     def on_event(self, event, data):
-        if event == "execution_start":
-            self.clear()
+        """A new run starts the frames over: execution_start (sent only for runs queued with a
+        client_id), or any event naming another prompt_id (progress, executing and progress_state
+        come for every run, also for those queued by scripts or timers)."""
+        prompt_id = data.get("prompt_id") if isinstance(data, dict) else None
+        with self._lock:
+            new_run = event == "execution_start" or (prompt_id is not None and prompt_id != self._prompt_id)
+            if prompt_id is not None:
+                self._prompt_id = prompt_id
+            if new_run:
+                self._clear_locked()
 
     def latest(self):
         with self._lock:
@@ -129,5 +137,8 @@ class LiveFrames:
 
     def clear(self):
         with self._lock:
-            self._frames.clear()
-            self._step_id += 1      # the next run's first step must not repeat the id a client already saw
+            self._clear_locked()
+
+    def _clear_locked(self):
+        self._frames.clear()
+        self._step_id += 1      # the next step, or the next run's first, must not repeat an id a client already saw

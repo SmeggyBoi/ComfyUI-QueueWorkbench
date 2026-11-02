@@ -10,7 +10,10 @@ globalThis.window   = { matchMedia: () => ({ matches: true }), innerWidth: 1000,
 globalThis.document = { hidden: false, getElementById: () => null, addEventListener() {}, removeEventListener() {},
                         createElement: () => fake(), body: { appendChild() {} }, querySelector: () => null, querySelectorAll: () => [] };
 globalThis.localStorage = { getItem: () => null, setItem() {} };
-const api = { addEventListener() {} };
+// The module's WS listeners (execution_start, progress, ...), so a test can fire them
+const listeners = {};
+const api = { addEventListener(type, fn) { (listeners[type] ??= []).push(fn); } };
+const fire = (type, detail) => (listeners[type] || []).forEach(fn => fn({ detail }));
 // The poll's timers run at once, so a test doesn't wait out the 500 ms between polls
 const soon = (fn) => globalThis.setTimeout(fn, 0);
 const { previewImage, shouldPollFrames, stageModel, collapsedPref, setCollapsedPref, interruptRun, STAGE_COLLAPSED_KEY, endLabel, viewerRunStep,
@@ -22,7 +25,8 @@ return { previewImage, shouldPollFrames, stageModel, collapsedPref, setCollapsed
 }, polling: {
     startAnimation, stopAnimation,
     start: startPreviewPolling, stop: stopPreviewPolling, animFrames: () => animFrames,
-    reset() { stopPreviewPolling(); stopAnimation(); },
+    wsFrames: { get: () => wsFramesReceived, set(n) { wsFramesReceived = n; } },
+    reset() { stopPreviewPolling(); stopAnimation(); liveRunId = null; liveRunBefore = null; wsFramesReceived = 0; },
     setState(s) { isGenerating = s.isGenerating; panelOpen = s.panelOpen; liveViewerOpen = s.viewerOpen ?? false; },
 } };`)({ registerExtension() {} }, api, soon);
 
@@ -675,6 +679,135 @@ test("the viewer zooms like the gallery's: a double-tap on the frame zooms in, a
         stage.listeners.click[0]();
         assert.equal(view().removed, false, "a tap on the black doesn't close a live view");
     });
+});
+
+// Paints right away: a preload that loads at once
+const instantImages = () => { globalThis.Image = class { set src(url) { queueMicrotask(() => this.onload()); } }; };
+const ticks = () => settle(250);   // three 12 fps animation ticks
+
+test("a run that follows another at once starts the stage and the viewer on the placeholder; the animation before it stops", async () => {
+    for (const panelOpen of [true, false]) {
+        await withViewer(async ({ dom, queue, view }) => {
+            instantImages();
+            queue.set(running);
+            dom["qm-live-stage"].dataset.promptId = running[1];
+            polling.setState({ isGenerating: true, panelOpen });
+            await stageRuns.refresh();
+            openLiveViewer();
+            polling.startAnimation(["blob:a1", "blob:a2"]);
+            await ticks();
+            assert.match(frameOf(view()).src, /^blob:a/);
+            if (panelOpen) assert.match(dom["qm-stage-img"].src, /^blob:a/);
+            queue.set(next);   // no empty queue in between; the frames poll finds nothing (404) for the new run yet
+            await stageRuns.refresh();
+            await ticks();
+            assert.equal(polling.animFrames().length, 0, `the run before's animation is over (panel ${panelOpen ? "open" : "closed"})`);
+            assert.match(view().found[".qm-live-title"].textContent, new RegExp(`^● Live · ${next[1].slice(0, 8)}`));
+            assert.equal(frameOf(view()).style.display, "none", "no frame of the run before in the viewer");
+            assert.notEqual(view().found[".qm-live-wait"].style.display, "none");
+            if (panelOpen) {
+                assert.equal(dom["qm-stage-img"].src, undefined, "no frame of the run before on the stage");
+                assert.equal(dom["qm-stage-wait"].style.display, "flex");
+            }
+        });
+    }
+});
+
+test("a run that starts in the grace period of the one before starts on the placeholder too", async () => {
+    await withViewer(async ({ dom, queue }) => {
+        instantImages();
+        queue.set(running);
+        polling.setState({ isGenerating: true, panelOpen: true });
+        await stageRuns.refresh();
+        polling.startAnimation(["blob:a1"]);
+        await ticks();
+        queue.set();
+        await stageRuns.refresh();
+        assert.equal(dom["qm-stage-img"].src, "blob:a1", "the ended run keeps its last frame for the grace period");
+        queue.set(next);
+        await stageRuns.refresh();
+        await ticks();
+        assert.equal(dom["qm-live-stage"].dataset.promptId, next[1]);
+        assert.equal(dom["qm-stage-img"].src, undefined);
+        assert.equal(dom["qm-stage-wait"].style.display, "flex");
+    });
+});
+
+test("opening the panel during a run keeps the frames that are already there", async () => {
+    await withViewer(async ({ dom, queue }) => {
+        instantImages();
+        polling.setState({ isGenerating: true, panelOpen: true });
+        polling.startAnimation(["blob:b1"]);
+        queue.set(next);
+        await stageRuns.refresh();
+        await ticks();
+        assert.equal(polling.animFrames().length, 1);
+        assert.equal(dom["qm-stage-img"].src, "blob:b1");
+    });
+});
+
+test("the next run is polled for again, also on a page that had stopped polling because WS frames came", async () => {
+    await withViewer(async ({ queue, frames }) => {
+        queue.set(running);
+        polling.setState({ isGenerating: true, panelOpen: true });
+        await stageRuns.refresh();
+        polling.wsFrames.set(10);   // a run queued without a client_id sends its frames to every page...
+        polling.start(0);
+        await settle();
+        const before = frames.fetched;
+        assert.equal(before, 0, "...so the frames poll ended itself");
+        queue.set(next);   // queued from another device: its frames go to that device only
+        await stageRuns.refresh();
+        await settle();
+        assert.equal(polling.wsFrames.get(), 0);
+        assert.ok(frames.fetched > before, "the next run's frames are polled");
+    });
+});
+
+test("a new run named over the WS (execution_start, or progress of a run queued without a client_id) starts the frames over", async () => {
+    for (const event of ["execution_start", "progress"]) {
+        await withViewer(async ({ dom }) => {
+            instantImages();
+            polling.setState({ isGenerating: true, panelOpen: true });
+            fire(event, { prompt_id: running[1], value: 1, max: 20 });
+            polling.startAnimation(["blob:a1"]);
+            await ticks();
+            fire(event, { prompt_id: running[1], value: 2, max: 20 });
+            assert.equal(polling.animFrames().length, 1, `the same run's ${event} changes nothing`);
+            fire(event, { prompt_id: next[1], value: 1, max: 20 });
+            await ticks();
+            assert.equal(polling.animFrames().length, 0, `${event} of the next run`);
+            assert.equal(dom["qm-stage-img"].src, undefined);
+        });
+    }
+});
+
+test("a queue answer fetched before the WS named the next run doesn't bring the run before back", async () => {
+    await withViewer(async ({ dom, queue }) => {
+        instantImages();
+        polling.setState({ isGenerating: true, panelOpen: true });
+        fire("execution_start", { prompt_id: running[1] });
+        fire("execution_start", { prompt_id: next[1] });
+        polling.startAnimation(["blob:b1"]);
+        queue.set(running);   // still running when the queue answered
+        await stageRuns.refresh();
+        await ticks();
+        assert.equal(polling.animFrames().length, 1, "the next run's frames stay");
+        assert.equal(dom["qm-stage-img"].src, "blob:b1");
+        queue.set(next);
+        await stageRuns.refresh();
+        await ticks();
+        assert.equal(polling.animFrames().length, 1, "and are still its own on the next answer");
+    });
+});
+
+test("a run that succeeds leaves the server's frames alone: the server starts them over with the next run", async () => {
+    const calls = [];
+    api.fetchApi = async (url, init) => { calls.push(url); return { ok: true, json: async () => ({}) }; };
+    fire("execution_success", { prompt_id: running[1] });
+    await settle();
+    assert.deepEqual(calls.filter(url => url.includes("/preview/clear")), []);
+    polling.reset();
 });
 
 let failed = 0;

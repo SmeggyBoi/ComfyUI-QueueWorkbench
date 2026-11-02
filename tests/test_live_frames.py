@@ -118,7 +118,34 @@ class LiveFramesTests(unittest.TestCase):
     def test_other_events_do_not_clear(self):
         self.frames.capture(1, JPEG)
         self.frames.on_event("progress", {"value": 1})
+        self.frames.on_event("status", {"status": {"exec_info": {"queue_remaining": 1}}})
+        self.frames.on_event("executed", None)
         self.assertEqual(self.frames.latest(), JPEG)
+
+    def test_events_of_the_same_run_do_not_clear(self):
+        self.frames.on_event("executing", {"node": "3", "prompt_id": "a"})
+        self.frames.capture(1, JPEG)
+        for event in ("progress", "progress_state", "executing", "execution_success"):
+            with self.subTest(event=event):
+                self.frames.on_event(event, {"node": "3", "value": 2, "max": 20, "prompt_id": "a"})
+                self.assertEqual(self.frames.latest(), JPEG)
+
+    def test_an_event_of_another_run_clears(self):
+        """execution_start reaches the server only for a run with a client_id; runs queued by scripts
+        or timers announce themselves with progress, executing and progress_state."""
+        for event in ("progress", "executing", "progress_state"):
+            with self.subTest(event=event):
+                frames = live_frames.LiveFrames(clock=lambda: self.now[0])
+                frames.on_event("progress", {"value": 1, "max": 20, "prompt_id": "a", "node": "3"})
+                frames.capture(1, JPEG)
+                before = frames.frames()["step_id"]
+                frames.on_event(event, {"value": 1, "max": 20, "node": "3", "nodes": {}, "prompt_id": "b"})
+                self.assertIsNone(frames.frames())
+                self.assertIsNone(frames.latest())
+                frames.capture(1, JPEG)
+                self.assertNotEqual(frames.frames()["step_id"], before)
+                frames.on_event("progress", {"value": 2, "max": 20, "prompt_id": "b", "node": "3"})
+                self.assertEqual(frames.latest(), JPEG, "the new run's own events keep its frames")
 
     def test_clear(self):
         self.frames.capture(1, JPEG)

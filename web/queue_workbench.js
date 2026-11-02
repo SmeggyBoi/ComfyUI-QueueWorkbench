@@ -3400,17 +3400,18 @@ async function refreshQueue() {
         // The estimates alongside, so rows and their start times are of the same moment
         const [data] = await Promise.all([fetchQueue(), refreshFreeze(), panelOpen || liveViewerOpen ? refreshEstimates() : null]);
         queueData = data;
-        const hasRunning = (queueData.queue_running || []).length > 0;
-        if (panelOpen) trackStageRun((queueData.queue_running || [])[0] || null);   // an answer that lands after the panel closed must not start tracking again
-        if (hasRunning && !isGenerating) {
+        const running = (queueData.queue_running || [])[0] || null;
+        if (panelOpen) trackStageRun(running);   // an answer that lands after the panel closed must not start tracking again
+        if (running && !isGenerating) {
             isGenerating     = true;
             wsFramesReceived = 0;
             startPreviewPolling();
-        } else if (!hasRunning && isGenerating) {
+        } else if (!running && isGenerating) {
             isGenerating = false;
             stopPreviewPolling();
             setTimeout(() => { if (!isGenerating) stopAnimation(); }, 2000);
         }
+        followLiveRun(running?.[1]);
         renderQueue();
         if (panelOpen) renderLiveStage();
         liveViewer?.render();
@@ -3733,11 +3734,36 @@ function disconnectPreviewSocket() {
     stopAnimation();
 }
 
-api.addEventListener("execution_start", () => {
+// The run the live frames belong to. A run that follows another starts the stage and the viewer on
+// the placeholder: the frames, the animation and the frames poll of the run before must not go on
+// under its header. Noticed by the queue poll (any page), execution_start (the queuing page) and
+// progress (also every page that gets the WS frames of a run queued without a client_id).
+let liveRunId     = null;
+let liveRunBefore = null;   // a queue answer fetched just before the WS named the next run still names this one
+
+function followLiveRun(promptId) {
+    if (!promptId || promptId === liveRunId || promptId === liveRunBefore) return;
+    const before  = liveRunId;
+    liveRunBefore = before;
+    liveRunId     = promptId;
+    // Nothing to start over on the first run a page sees: WS frames come with progress events, which
+    // would have named an earlier run, and polled frames are the server's current run's
+    if (before === null) return;
+    stopAnimation();
+    setLiveFrame(null);
+    wsFramesReceived = 0;    // the WS frames that stopped this page polling were the run before's
+    stopPreviewPolling();    // forgets the last version too
+    if (isGenerating) startPreviewPolling(0);
+}
+
+api.addEventListener("execution_start", ({ detail }) => {
     isGenerating = true;
     wsFramesReceived = 0;
+    followLiveRun(detail?.prompt_id);
     startPreviewPolling();
 });
+
+api.addEventListener("progress", ({ detail }) => followLiveRun(detail?.prompt_id));
 
 // A finished run (success, error or interrupted) can be a brand-new workflow or just miss the
 // active History filter, so the filtered poll in refreshHistory() never sees it; refresh the
@@ -3750,7 +3776,8 @@ api.addEventListener("execution_success", () => {
     isGenerating = false;
     stopPreviewPolling();
     setTimeout(() => { if (!isGenerating) stopAnimation(); }, 2000);
-    api.fetchApi("/queue_workbench/preview/clear", { method: "POST" }).catch(() => {});
+    // No /preview/clear: the server starts the frames over with the next run, and a clear from here
+    // could take that run's first frames from other devices
     historyMightHaveNewWorkflow();
 });
 
