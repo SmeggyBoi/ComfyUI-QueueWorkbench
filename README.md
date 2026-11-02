@@ -152,7 +152,9 @@ queued it, stays on both tabs, and goes away a moment after the run ends.
   remembered on that device.
 - Under the preview: a progress bar with the time left (from the estimates),
   or the current node and step, and a full-width **Interrupt** that stops the
-  run shown. Previews of video workflows animate.
+  run shown. Video previews animate only where they send every frame of a
+  step: Video Helper Suite's animated previews and the WanVideo wrapper. Core
+  ComfyUI's video previews show one frame per step.
 - **Tap the preview for the full-screen view.** It keeps updating live and zooms
   like the gallery viewer (pinch or double-tap, drag to pan). Progress and a big
   *Interrupt* sit at the bottom, and it also works when the panel closes under
@@ -162,7 +164,8 @@ queued it, stays on both tabs, and goes away a moment after the run ends.
 
 ### Sharp previews
 
-By default ComfyUI shows a blurry latent preview. For sharp ones, start ComfyUI
+Core ComfyUI's default is `--preview-method none` (no previews); `auto` and
+`latent2rgb` give a blurry latent preview. For sharp ones, start ComfyUI
 with `--preview-method taesd` (or set the frontend's *Live preview method* to
 `taesd`; `default` follows the launch option) and put the matching TAE decoders
 in `models/vae_approx`. ComfyUI picks the decoder from the model's latent
