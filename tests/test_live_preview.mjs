@@ -24,8 +24,8 @@ return { previewImage, shouldPollFrames, stageModel, collapsedPref, setCollapsed
     render: renderLiveStage, refresh: refreshQueue, setQueue(q) { queueData = q; },
 }, polling: {
     startAnimation, stopAnimation,
-    start: startPreviewPolling, stop: stopPreviewPolling, animFrames: () => animFrames,
-    wsFrames: { get: () => wsFramesReceived, set(n) { wsFramesReceived = n; } },
+    start: startPreviewPolling, stop: stopPreviewPolling, animFrames: () => animFrames, index: () => animIndex,
+    process: processPreviewBuffer, wsFrames: { get: () => wsFramesReceived, set(n) { wsFramesReceived = n; } },
     reset() { stopPreviewPolling(); stopAnimation(); liveRunId = null; liveRunBefore = null; wsFramesReceived = 0; },
     setState(s) { isGenerating = s.isGenerating; panelOpen = s.panelOpen; liveViewerOpen = s.viewerOpen ?? false; },
 } };`)({ registerExtension() {} }, api, soon);
@@ -299,7 +299,7 @@ test("stopping the animation keeps the last frame while the stage shows it, and 
     });
 });
 
-test("every 200 with frames restarts the animation, also when the step and the count stay the same", async () => {
+test("every 200 with frames animates its frames, also when the step and the count stay the same", async () => {
     // The server keeps the newest 50 frames of a step: during a long burst count sticks at 50 and so does step_id
     const calls = await runPolls([step(3, 50, 10), step(3, 50, 11)]);
     const [none, first, second] = calls.map(c => c.anim);
@@ -807,6 +807,46 @@ test("a run that succeeds leaves the server's frames alone: the server starts th
     fire("execution_success", { prompt_id: running[1] });
     await settle();
     assert.deepEqual(calls.filter(url => url.includes("/preview/clear")), []);
+    polling.reset();
+});
+
+test("a core preview over the WS (type 4, one per sampler step) shows at once; a burst of type 1 frames waits for its end", async () => {
+    polling.reset();
+    polling.setState({ isGenerating: true, panelOpen: true });
+    const core = () => withMetadata('{"image_type":"image/jpeg"}', JPEG);
+    polling.process(core());
+    assert.equal(polling.animFrames().length, 1, "no wait for the end of a burst");
+    const first = polling.animFrames();
+    polling.process(core());
+    assert.equal(polling.animFrames().length, 1, "each one is a step of its own");
+    assert.notEqual(polling.animFrames(), first);
+    const shown = polling.animFrames();
+    polling.process(buffer(be32(1), be32(1), JPEG));
+    polling.process(buffer(be32(1), be32(1), JPEG));
+    assert.equal(polling.animFrames(), shown, "a burst is collected first");
+    await settle();
+    assert.equal(polling.animFrames().length, 2, "then animated");
+    polling.reset();
+    polling.setState({ isGenerating: false, panelOpen: false });
+});
+
+test("a 200 for the step that animates goes on from the frame it is at; a new step starts at its first", async () => {
+    polling.reset();
+    const answers = [step(3, 50, 10), step(3, 50, 11), step(4, 50, 12)];
+    const at = [];
+    globalThis.fetch = async () => {
+        at.push(polling.index());
+        const answer = answers.shift();
+        if (!answer) { polling.setState({ isGenerating: false, panelOpen: true }); return { ok: false, status: 404 }; }
+        if (at.length > 1) await ticks();   // the animation moves on while the poll is out
+        return { ok: true, status: 200, json: async () => answer.body };
+    };
+    polling.setState({ isGenerating: true, panelOpen: true });
+    polling.start(0);
+    await settle(1000);
+    assert.equal(at.length, 4);
+    assert.ok(at[2] >= 2, `the same step's newest frames go on where it was (at ${at[2]})`);
+    assert.equal(at[3], 0, "a new step starts at its first frame");
     polling.reset();
 });
 

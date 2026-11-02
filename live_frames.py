@@ -82,6 +82,7 @@ class LiveFrames:
         self._step_id = 0                           # increments each time a new step starts
         self._version = int(clock() * 1000)         # changes with every kept frame, even across restarts
         self._last_frame_time = 0.0
+        self._last_was_core = False
         self._prompt_id = None                      # the run the frames belong to
         self._lock = threading.Lock()               # send_sync runs on the sampler thread
 
@@ -92,19 +93,25 @@ class LiveFrames:
 
     def capture(self, event, data):
         """Keep the frame in a preview event. True if there was one."""
+        core = False
         if event == 1 or event == "b_preview":
             jpeg = _find_jpeg(data)
             frame = _Frame(data=jpeg) if jpeg else None
         else:
             source = _core_preview(event, data)
             frame = _Frame(source=source) if source else None
+            core = True
         if frame is None:
             return False
         now = self._clock()
         with self._lock:
-            if now - self._last_frame_time > self._step_gap_s and self._frames:   # gap in frames = new step
+            # A gap in frames starts a new step. Core sends one frame per sampler step, so each of
+            # its frames is a step of its own, however fast the sampler is.
+            new_step = core or self._last_was_core or now - self._last_frame_time > self._step_gap_s
+            if new_step and self._frames:
                 self._clear_locked()
             self._last_frame_time = now
+            self._last_was_core = core
             self._frames.append(frame)
             self._version += 1
         return True

@@ -3601,13 +3601,15 @@ const MAX_BUFFER     = 50;  // trigger animation if buffer hits this size
 // The frames go to the stage and the viewer, so there is nothing to paint while neither is open
 const framesWanted = () => panelOpen || liveViewerOpen;
 
-function startAnimation(frames) {
+// keepPlace: newer frames of the step that is animating, so it goes on from the frame it is at
+// instead of starting over (with a poll every 500 ms it would never get past the first few)
+function startAnimation(frames, keepPlace = false) {
     if (frames.length === 0) return;
 
     const wasRunning = !!animTimer;
     const oldFrames  = animFrames;
     animFrames = frames;
-    animIndex  = 0;
+    if (!keepPlace) animIndex = 0;
 
     setTimeout(() => { oldFrames.forEach(u => URL.revokeObjectURL(u)); }, 3000);
 
@@ -3624,8 +3626,8 @@ function startAnimation(frames) {
         }, 1000 / ANIM_FPS);
     }
 
-    // Apply immediately in case panel is already open
-    if (framesWanted()) setLiveFrame(animFrames[0]);
+    // Apply immediately in case panel is already open; a running animation shows the next frame on its own
+    if (framesWanted() && !(keepPlace && wasRunning)) setLiveFrame(animFrames[animIndex % animFrames.length]);
 }
 
 function stopAnimation() {
@@ -3690,6 +3692,16 @@ function processPreviewBuffer(buf) {
 
     const blob = new Blob([buf.slice(image.offset)], { type: image.mime });
     const url  = URL.createObjectURL(blob);
+
+    // Core sends one frame per sampler step (type 4, with metadata): each is a step of its own and
+    // shows at once. Steps faster than BURST_GAP_MS would otherwise pile up into one "burst".
+    if (new DataView(buf).getInt32(0) === 4) {
+        if (frameGapTimer) { clearTimeout(frameGapTimer); frameGapTimer = null; }
+        frameBuffer.forEach(u => URL.revokeObjectURL(u));
+        frameBuffer = [];
+        startAnimation([url]);
+        return;
+    }
 
     frameBuffer.push(url);
 
@@ -3799,6 +3811,7 @@ let wsFramesReceived  = 0;  // count of WS preview frames received this job
 let previewPollTimer  = null;
 let lastPollUrl       = null;
 let lastFrameVersion  = null; // version of the last answer; the next poll asks only for newer frames
+let lastFrameStep     = null; // step_id of the last answer
 let pollFrameUrls     = [];   // blob URLs for current polled step
 
 function base64ToUrl(b64) {
@@ -3842,6 +3855,8 @@ function startPreviewPolling(firstDelay = 2000) {
                     const data = await res.json();
                     if (previewPollTimer !== tick) return;
                     lastFrameVersion = data.version;
+                    const sameStep   = data.step_id === lastFrameStep;
+                    lastFrameStep    = data.step_id;
 
                     // A 200 means the server's version moved on. The server keeps only the newest frames of a
                     // step, so during a long burst step_id and count stay the same while the frames change.
@@ -3850,7 +3865,7 @@ function startPreviewPolling(firstDelay = 2000) {
                         pollFrameUrls.forEach(u => URL.revokeObjectURL(u));
                         pollFrameUrls = data.frames.map(b64 => base64ToUrl(b64));
 
-                        startAnimation([...pollFrameUrls]);
+                        startAnimation([...pollFrameUrls], sameStep);
                     }
                 }
             } else {
@@ -3872,6 +3887,7 @@ function stopPreviewPolling() {
     pollFrameUrls.forEach(u => URL.revokeObjectURL(u));
     pollFrameUrls    = [];
     lastFrameVersion = null;
+    lastFrameStep    = null;
 }
 
 // NOTE: We deliberately do NOT listen to the "status" websocket event here for polling.

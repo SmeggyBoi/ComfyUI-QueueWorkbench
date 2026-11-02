@@ -102,12 +102,36 @@ class LiveFramesTests(unittest.TestCase):
 
     def test_frames_payload_is_bytes(self):
         self.frames.capture(1, JPEG)
+        self.frames.capture(1, b"\x00" * 8 + PNG)
+        result = self.frames.frames()
+        self.assertEqual(result["frames"], [JPEG, PNG])
         self.frames.capture(4, (("JPEG", solid((8, 8), "red"), 512), {}))
         result = self.frames.frames()
-        self.assertEqual(result["count"], 2)
-        self.assertEqual(result["frames"][0], JPEG)
         self.assertTrue(all(isinstance(f, bytes) for f in result["frames"]))
-        self.assertEqual(result["frames"][1], self.frames.latest())
+        self.assertEqual(result["frames"][-1], self.frames.latest())
+
+    def test_core_frames_are_steps_of_their_own(self):
+        """Core sends one frame per sampler step: however fast they come, each one replaces the last."""
+        self.frames.capture(2, ("JPEG", solid((8, 8), "red"), 512))
+        first = self.frames.frames()["step_id"]
+        self.now[0] += 0.05
+        self.frames.capture(4, (("JPEG", solid((8, 8), "blue"), 512), {"node_id": "3"}))
+        result = self.frames.frames()
+        self.assertEqual(result["count"], 1)
+        self.assertEqual(result["step_id"], first + 1)
+        self.assertEqual(result["frames"], [self.frames.latest()])
+        self.assertGreater(Image.open(io.BytesIO(self.frames.latest())).getpixel((4, 4))[2], 200, "the newest frame")
+        self.now[0] += 0.05
+        self.frames.capture(2, ("JPEG", solid((8, 8), "green"), 512))
+        self.assertEqual(self.frames.frames()["step_id"], first + 2)
+
+    def test_burst_after_core_frame_starts_a_new_step(self):
+        self.frames.capture(2, ("JPEG", solid((8, 8), "red"), 512))
+        self.now[0] += 0.05
+        self.frames.capture(1, JPEG)
+        self.now[0] += 0.05
+        self.frames.capture(1, JPEG)
+        self.assertEqual(self.frames.frames()["count"], 2)
 
     def test_execution_start_clears(self):
         self.frames.capture(1, JPEG)
