@@ -850,6 +850,42 @@ test("a 200 for the step that animates goes on from the frame it is at; a new st
     polling.reset();
 });
 
+// A stage as the browser lays it out: 160 px tall unshrunk (60 of it the preview), 75 px when the panel
+// squeezes it; the queue list's box ends at listBottom (its content may run further)
+function laidOutStage({ panelHeight, listBottom }) {
+    const dom = fakeDom();
+    const stage = dom["qm-live-stage"];
+    const media = { offsetHeight: 60 };
+    Object.defineProperty(stage, "clientHeight", { get() { return this.style.flexShrink === "0" ? 160 : 75; } });
+    stage.parentElement = { clientHeight: panelHeight, scrollHeight: listBottom + 200 };
+    stage.querySelector = (sel) => sel === "#qm-stage-media" ? media : { style: {}, textContent: "" };
+    stage.querySelectorAll = () => [];
+    Object.assign(dom["qm-queue-view"], { offsetTop: listBottom - 98, offsetHeight: 98 });
+    return dom;
+}
+
+test("only the preview gives way: the stage keeps room for its top line, progress and Interrupt", async () => {
+    const dom = laidOutStage({ panelHeight: 600, listBottom: 560 });
+    await withDom(dom, () => {
+        stageRuns.setQueue(queueOf(running));
+        stageRuns.render();
+        assert.equal(dom["qm-live-stage"].style.minHeight, "100px");
+        assert.equal(dom["qm-live-stage"].style.flexShrink, "", "measured unshrunk, then left to shrink again");
+        assert.equal(dom["qm-queue-view"].style.minHeight, "min(180px, 25vh)", "room enough: the lists keep their floor");
+    });
+});
+
+test("in a short panel (a phone on its side) the lists go below their floor rather than out of the panel", async () => {
+    const dom = laidOutStage({ panelHeight: 273, listBottom: 298 });
+    await withDom(dom, () => {
+        stageRuns.setQueue(queueOf(running));
+        stageRuns.render();
+        assert.equal(dom["qm-live-stage"].style.minHeight, "100px");
+        assert.equal(dom["qm-queue-view"].style.minHeight, "max(0px, min(180px, 25vh) - 25px)");
+        assert.equal(dom["qm-history-view"].style.minHeight, "max(0px, min(180px, 25vh) - 25px)");
+    });
+});
+
 let failed = 0;
 for (const [name, fn] of tests) {
     try { await fn(); console.log(`ok   ${name}`); } catch (e) { failed++; console.log(`FAIL ${name}\n     ${e.message}`); }

@@ -388,6 +388,7 @@ function createPanel() {
 const STAGE_GRACE_MS      = 2000;   // how long the last frame stays after the run has ended
 const STAGE_COLLAPSED_KEY = "qm.liveStageCollapsed";
 const STAGE_STOP          = "background:#8b0000;border:none;color:#fff;border-radius:4px;cursor:pointer;flex-shrink:0;";
+const STAGE_LIST_FLOOR    = "min(180px, 25vh)";   // how far the lists give way to the stage
 
 let stageRunId     = null;    // the run the stage last saw running...
 let stageItem      = null;    // ...and its queue entry, for the title
@@ -443,7 +444,7 @@ function createLiveStage() {
             <button id="qm-stage-toggle" style="background:none;border:none;color:#aaa;font-size:14px;cursor:pointer;padding:4px 8px;margin:-4px -8px -4px auto;"></button>
         </div>
         <div id="qm-stage-body" style="display:flex;flex-direction:column;flex:1 1 auto;min-height:0;gap:6px;padding:0 10px 10px;">
-            <div style="flex:1 1 auto;min-height:0;display:flex;flex-direction:column;background:#000;border-radius:5px;overflow:hidden;">
+            <div id="qm-stage-media" style="flex:1 1 auto;min-height:0;display:flex;flex-direction:column;background:#000;border-radius:5px;overflow:hidden;">
                 <div id="qm-stage-wait" style="height:min(30vh,220px);display:flex;align-items:center;justify-content:center;color:#777;font-size:12px;">waiting for preview…</div>
                 <img id="qm-stage-img" alt="" title="Open full screen" style="display:none;width:100%;flex:0 1 auto;min-height:0;max-height:min(60vh,520px);object-fit:contain;cursor:zoom-in;">
             </div>
@@ -475,14 +476,33 @@ function setLiveFrame(url) {
 }
 
 // With the stage up, the lists give way first, down to a floor that keeps the queue usable; only
-// then does the preview shrink (flex shrinks in proportion to size, and a long list is the bigger one)
-function setStageRoom(on) {
+// then does the preview shrink (flex shrinks in proportion to size, and a long list is the bigger one).
+// shortBy: how far the panel would run over with the lists at their floor; they go that much lower.
+function setStageRoom(on, shortBy = 0) {
     for (const id of ["qm-queue-view", "qm-history-view"]) {
         const view = document.getElementById(id);
         if (!view) continue;
-        view.style.minHeight  = on ? "min(180px, 25vh)" : "";
+        view.style.minHeight  = !on ? "" : shortBy > 0 ? `max(0px, ${STAGE_LIST_FLOOR} - ${shortBy}px)` : STAGE_LIST_FLOOR;
         view.style.flexShrink = on ? "1000" : "";
     }
+}
+
+// The stage's top line, progress and Interrupt always stay in view; only the preview gives way. In a
+// short viewport (a phone on its side) that can still leave too little room for the lists' floor:
+// then the lists go below it rather than out of the bottom of the panel.
+function fitLiveStage(stage) {
+    const panel = stage.parentElement;
+    const media = stage.querySelector("#qm-stage-media");
+    stage.style.minHeight = "";
+    if (!panel || !media || stageCollapsed) return;
+    stage.style.flexShrink = "0";   // measured at its full height; nothing is painted in between
+    const fixed = stage.clientHeight - media.offsetHeight;
+    stage.style.flexShrink = "";
+    stage.style.minHeight = `${fixed}px`;
+    // The shown list is the panel's last box; its content may run past it, so its box is what counts
+    const list = document.getElementById(activeTab === "history" ? "qm-history-view" : "qm-queue-view");
+    const over = list ? list.offsetTop + list.offsetHeight - panel.clientHeight : 0;
+    if (over > 0) setStageRoom(true, over);
 }
 
 function hideLiveStage() {
@@ -536,6 +556,7 @@ function renderLiveStage() {
         btn.disabled      = model.ended;
         btn.style.opacity = model.ended ? "0.4" : "1";
     }
+    fitLiveStage(stage);
 }
 
 function setTab(tab) {
