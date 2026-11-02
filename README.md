@@ -131,7 +131,7 @@ red banner at the top tells you so.
 | Restore after a restart | *Saved from previous session* section: restore one or all, or discard |
 | See finished runs | *History* tab; *Show more* loads older ones |
 | See finished runs as a gallery | ▦ in the *History* tab's filter bar (☰ for the list again). Tap a tile to see its outputs full screen: swipe or ‹ › / ← → between them, pinch or double-tap to zoom, ⬇ to download, Esc or a tap beside the image to close. |
-| Watch the running job | The live stage above the tabs. **▾** collapses it to a slim bar (remembered per device); **Interrupt** stops the run it shows. |
+| Watch the running job | The live stage above the tabs. Tap its top line (or **▾**) to collapse it to a slim bar (remembered per device); **Interrupt** stops the run it shows. |
 | Watch it full screen | Tap the preview in the live stage: pinch or double-tap to zoom, drag to pan, ✕ or Esc to close |
 | Compare two finished runs | *⇄ Compare…* in a run's detail card, then tap the other run (Esc or *Cancel* to stop), or *⇄ vs previous* for the run of the same workflow before it |
 | Run a finished run again | ⤴ on its history row (same seed) |
@@ -147,9 +147,10 @@ While a run goes, the panel pins its preview between the header and the
 *Queue* / *History* tabs. It appears for every run, whichever device or timer
 queued it, stays on both tabs, and goes away a moment after the run ends.
 
-- The top line reads `● Live · <run id> · <workflow name>`. **▾** collapses the
-  stage to a slim bar with the progress and a small *Interrupt*; the choice is
-  remembered on that device.
+- The top line reads `● Live · <run id> · <workflow name>`. Tapping it (or **▾**)
+  collapses the stage to a slim bar with just the progress, and tapping the bar
+  opens it again; the choice is remembered on that device. The slim bar has no
+  *Interrupt*, so a tap meant to open the preview can't stop the run.
 - Under the preview: a progress bar with the time left (from the estimates),
   or the current node and step, and a full-width **Interrupt** that stops the
   run shown. Video previews animate only where they send every frame of a

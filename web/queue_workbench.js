@@ -8,7 +8,7 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 
-const BUILD = "2026-11-01a";
+const BUILD = "2026-11-02a";
 
 // Stale-JS detection (PWA caches extension JS hard): compare this bundle's BUILD
 // against the stamp the backend reads from web/queue_workbench.js ON DISK.
@@ -435,11 +435,10 @@ function createLiveStage() {
     stage.id = "qm-live-stage";
     stage.style.cssText = "display:none;flex-direction:column;flex:0 1 auto;min-height:0;overflow:hidden;background:#17151f;border-bottom:1px solid #333;";
     stage.innerHTML = `
-        <div style="display:flex;align-items:center;gap:8px;padding:6px 10px;flex-shrink:0;">
+        <div id="qm-stage-head" style="display:flex;align-items:center;gap:8px;padding:6px 10px;flex-shrink:0;cursor:pointer;">
             <span id="qm-stage-title" style="flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;"></span>
             <div id="qm-stage-mini" style="display:none;flex:1 1 0;min-width:0;align-items:center;gap:8px;">
                 ${stageProgressHtml("flex:1 1 0;min-width:40px;")}
-                <button id="qm-stage-stop-mini" style="${STAGE_STOP}margin-left:auto;padding:2px 8px;font-size:11px;">Interrupt</button>
             </div>
             <button id="qm-stage-toggle" style="background:none;border:none;color:#aaa;font-size:14px;cursor:pointer;padding:4px 8px;margin:-4px -8px -4px auto;"></button>
         </div>
@@ -452,14 +451,14 @@ function createLiveStage() {
             <button id="qm-stage-stop" style="${STAGE_STOP}width:100%;padding:8px;font-size:13px;">Interrupt</button>
         </div>`;
     stage.querySelector("#qm-stage-img").addEventListener("click", openLiveViewer);
-    stage.querySelector("#qm-stage-toggle").addEventListener("click", () => {
+    // The whole top line toggles, so the small ▸ isn't the only target. The collapsed bar has no
+    // Interrupt: a tap meant to open the preview must never stop the run.
+    stage.querySelector("#qm-stage-head").addEventListener("click", () => {
         stageCollapsed = !stageCollapsed;
         setCollapsedPref(localStorage, stageCollapsed);
         renderLiveStage();
     });
-    for (const btn of stage.querySelectorAll("#qm-stage-stop, #qm-stage-stop-mini")) {
-        btn.addEventListener("click", () => window._qmInterrupt(stage.dataset.promptId || null));
-    }
+    stage.querySelector("#qm-stage-stop").addEventListener("click", () => window._qmInterrupt(stage.dataset.promptId || null));
     return stage;
 }
 
@@ -552,10 +551,9 @@ function renderLiveStage() {
 
     const progress = running ? runningProgress(estimates, running) : null;
     for (const block of stage.querySelectorAll(".qm-stage-progress")) showProgress(block, progress);
-    for (const btn of stage.querySelectorAll("#qm-stage-stop, #qm-stage-stop-mini")) {
-        btn.disabled      = model.ended;
-        btn.style.opacity = model.ended ? "0.4" : "1";
-    }
+    const stop = stage.querySelector("#qm-stage-stop");
+    stop.disabled      = model.ended;
+    stop.style.opacity = model.ended ? "0.4" : "1";
     fitLiveStage(stage);
 }
 
