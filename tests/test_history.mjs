@@ -8,9 +8,9 @@ globalThis.document = { getElementById: () => null };
 const historyListeners = {};   // event name -> the module's handler, for the finish-event tests below
 const api = { addEventListener(event, fn) { historyListeners[event] = fn; } };   // the History tests below set api.fetchApi
 const { runResult, fmtDuration, finishedInfo, outputMedia, requeueBody, mergeNewRuns, historyRowHtml, detailHtml, groupInfo, historyQuery, workflowOptionsHtml,
-        refreshHistory, refreshHistoryWorkflows, setHistoryFilter, clearHistoryFilter, togglePin, historyState, setPanel } = new Function("app", "api",
+        refreshHistory, refreshHistoryWorkflows, setHistoryFilter, clearHistoryFilter, setPinnedFilter, togglePin, historyState, setPanel } = new Function("app", "api",
     src + "\nreturn { runResult, fmtDuration, finishedInfo, outputMedia, requeueBody, mergeNewRuns, historyRowHtml, detailHtml, groupInfo, historyQuery, workflowOptionsHtml,"
-        + " refreshHistory, refreshHistoryWorkflows, setHistoryFilter, clearHistoryFilter, togglePin, historyState: () => ({ historyRuns, historyNewestId }),"
+        + " refreshHistory, refreshHistoryWorkflows, setHistoryFilter, clearHistoryFilter, setPinnedFilter, togglePin, historyState: () => ({ historyRuns, historyNewestId }),"
         + " setPanel: (open, tab) => { panelOpen = open; activeTab = tab; } };")({ registerExtension() {} }, api);
 
 const tests = [];
@@ -161,6 +161,8 @@ test("history query: the page or poll part, then only the filters that are set",
         "limit=50&before=12&status=error&workflow=Long+Videos&q=sunlit+shop");
     assert.equal(historyQuery({ status: "", workflow: "", q: "   " }, { after: 7 }), "after=7&workflow=", "unnamed; only spaces is no search");
     assert.equal(historyQuery({ ...none, q: "100% a_b" }, {}), "q=100%25+a_b");
+    assert.equal(historyQuery({ ...none, pinned: true, q: "shop" }, { limit: 50 }), "limit=50&pinned=1&q=shop");
+    assert.equal(historyQuery({ ...none, pinned: false }, {}), "");
 });
 
 test("workflow filter: all, each workflow with its run count, unnamed; the chosen one stays listed", () => {
@@ -211,7 +213,7 @@ test("a filter change while a request is out: its answer is dropped and the new 
 
 test("Clear filters on an empty history: the plain empty state, not the filtered one", async () => {
     const list = { innerHTML: "", querySelector: () => null };
-    const els  = { "qm-history": list, "qm-history-more": { style: {} }, "qm-filter-status": {}, "qm-filter-q": { value: "zebra" }, "qm-filter-workflow": {} };
+    const els  = { "qm-history": list, "qm-history-more": { style: {} }, "qm-filter-status": {}, "qm-filter-pinned": { style: {} }, "qm-filter-q": { value: "zebra" }, "qm-filter-workflow": {} };
     document.getElementById = id => els[id] ?? null;
     api.fetchApi = async () => answer({ runs: [], more: false });
     try {
@@ -222,6 +224,14 @@ test("Clear filters on an empty history: the plain empty state, not the filtered
         await settle();
         assert.match(list.innerHTML, /No finished runs yet/);
         assert.equal(els["qm-filter-q"].value, "");
+        setPinnedFilter(true);
+        await settle();
+        assert.equal(els["qm-filter-pinned"].textContent, "★");
+        assert.match(list.innerHTML, /No runs match these filters/);
+        clearHistoryFilter();
+        await settle();
+        assert.equal(els["qm-filter-pinned"].textContent, "☆");
+        assert.match(list.innerHTML, /No finished runs yet/);
     } finally {
         document.getElementById = () => null;
     }

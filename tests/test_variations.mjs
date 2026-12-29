@@ -190,6 +190,14 @@ test("object widgets_values (VHS style) are patched by value", () => {
     assert.deepEqual(rerollSeeds(item, seq(0.25)).workflow.nodes[0].widgets_values, { frame_rate: 16, seed: S1, videopreview: { hidden: false } });
 });
 
+test("a new seed goes into both copies of the widget values (ComfyUI loads the named one)", () => {
+    const item = run({ "3": { class_type: "KSampler", inputs: { seed: 1, cfg: 1 } } },
+        { id: "wf", nodes: [{ id: 3, type: "KSampler", widgets_values: [1, "fixed", 1], widgets_values_named: { seed: 1, control_after_generate: "fixed", cfg: 1 } }] });
+    const [node] = rerollSeeds(item, seq(0.25)).workflow.nodes;
+    assert.deepEqual(node.widgets_values, [S1, "fixed", 1]);
+    assert.deepEqual(node.widgets_values_named, { seed: S1, control_after_generate: "fixed", cfg: 1 });
+});
+
 test("no GUI node for a seed: the prompt is still re-rolled, the workflow left as it is", () => {
     const workflow = { id: "wf", nodes: [
         { id: 4, type: "KSampler", widgets_values: [9, "fixed"] },

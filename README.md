@@ -33,7 +33,7 @@ runs of the same workflow apart, and fix a queued run without re-queueing it.
   finish time and duration. The detail card shows every output and, for a failed
   run, the error. Queue a run again with ⤴ (same settings, same seed) or remove it
   with ✕. Filter by status, workflow or text in the prompts; pin a run with ☆ to
-  keep it beyond the 200. The history survives restarts.
+  keep it beyond the 200, and show only pinned runs with ☆ in the filter bar. The history survives restarts.
 - **Gallery and viewer.** ▦ in the *History* tab shows the finished runs as a
   grid, one tile per run with its first output (+N when it has more). A tile
   opens its outputs full screen: swipe or use ‹ › / ← → between them, pinch or
@@ -139,7 +139,7 @@ red banner at the top tells you so.
 | Duplicate a queued run with new seeds | *⧉ ×* next to a number in a pending or running run's detail card |
 | Remove a run from the history | ✕ on its history row (output files stay) |
 | Find a finished run | Filters at the top of the *History* tab: status, workflow, and a search over prompts and workflow names. They cover every stored run, not just the loaded ones. |
-| Keep a run for good | ☆ on its history row (★ = pinned). Pinned runs are never trimmed and don't count toward the 200. |
+| Keep a run for good | ☆ on its history row (★ = pinned). Pinned runs are never trimmed and don't count toward the 200. ☆ in the filter bar shows only those; it combines with the other filters. |
 
 ### Live stage
 
@@ -154,8 +154,9 @@ queued it, stays on both tabs, and goes away a moment after the run ends.
 - Under the preview: a progress bar with the time left (from the estimates),
   or the current node and step, and a full-width **Interrupt** that stops the
   run shown. Video previews animate only where they send every frame of a
-  step: Video Helper Suite's animated previews and the WanVideo wrapper. Core
-  ComfyUI's video previews show one frame per step.
+  step: Video Helper Suite's animated previews, the WanVideo wrapper and
+  KJNodes' *Model Preview Override* (at most 50 frames, spread over the clip).
+  Core ComfyUI's video previews show one frame per step.
 - **Tap the preview for the full-screen view.** It keeps updating live and zooms
   like the gallery viewer (pinch or double-tap, drag to pan). Progress and a big
   *Interrupt* sit at the bottom, and it also works when the panel closes under
@@ -186,9 +187,10 @@ a sharp preview method.
 - **Update** applies the edit only if the server accepts the whole graph, with
   every output valid. Otherwise you get an error naming the node, and the tab
   stays open.
-- Other queued runs of the same workflow are offered only where they still have
-  the *old* value. Changing a seed never spreads, while fixing a typo in a shared
-  prompt reaches every run that has it.
+- Other queued runs of the same workflow that still have the *old* value are
+  ticked, so fixing a typo in a shared prompt reaches every run that has it. Runs
+  with their own value, or from another workflow with the same node, are listed
+  unticked: tick them to overwrite theirs. Changing a seed never spreads.
 - Adding or removing nodes or links applies to the edited run only.
 - If the run starts while you're editing, you can queue your edit as a new run
   or keep the tab as a copy.
@@ -202,7 +204,7 @@ Push notifications are off unless you configure an ntfy topic. Copy
 |---|---|
 | `ntfy_url` | Full topic URL, e.g. `https://ntfy.sh/my-secret-topic` or your own server |
 | `public_url` | The address your phone uses to reach ComfyUI. If set, the notification attaches the finished file and gets a *Save* button that downloads it to your phone. |
-| `ntfy_quiet_seconds` | Waits this long after the last finished run before notifying. Workflows that finish in several passes then send one notification for the final file. Default 90. The *Queue finished* summary (two or more runs) waits for the queue to stay empty this long. |
+| `ntfy_quiet_seconds` | Waits this long after the last finished run before notifying. Workflows that finish in several passes then send one notification for the final file. Default 90; `0` notifies right away, once per run. Unfinished passes of a VHS meta-batch never notify. The *Queue finished* summary (two or more runs) waits for the queue to stay empty this long. |
 | `oom_retry` | Queue a run again once, at the front, when it fails because the GPU ran out of memory. Never twice, not while the queue is paused. Only runs queued from the ComfyUI page; runs queued by scripts or the API are left to the script. Not for VHS meta-batch runs. Default `true`. |
 
 Environment variables `QUEUE_WORKBENCH_NTFY_URL` and

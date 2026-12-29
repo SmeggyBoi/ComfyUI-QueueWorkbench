@@ -8,7 +8,7 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 
-const BUILD = "2026-11-02a";
+const BUILD = "2026-12-29b";
 
 // Stale-JS detection (PWA caches extension JS hard): compare this bundle's BUILD
 // against the stamp the backend reads from web/queue_workbench.js ON DISK.
@@ -61,9 +61,39 @@ async function deleteItem(promptId) {
 // With a prompt_id the server interrupts only that run, so a tap that lands as the next run starts
 // can't kill the wrong one; without one, whatever is running
 async function interruptRun(promptId) {
-    await api.fetchApi("/interrupt", promptId
+    const res = await api.fetchApi("/interrupt", promptId
         ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt_id: promptId }) }
         : { method: "POST" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+}
+
+// ComfyUI stops only after its current step, which can take a while: until the run is gone, its
+// Interrupt buttons say that the tap has arrived. They stay tappable, in case it has to be sent again.
+// A failure shows there too: on a phone the panel covers ComfyUI's toasts.
+let interrupting = null;   // { id, failed } of the run it was tapped for
+
+function paintStop(btn, promptId, ended = false) {
+    const asked = !ended && promptId && interrupting?.id === promptId ? interrupting : null;
+    btn.textContent   = !asked ? "Interrupt" : asked.failed ? "Failed, tap again" : "Interrupting…";
+    btn.disabled      = ended;
+    btn.style.opacity = ended ? "0.4" : asked && !asked.failed ? "0.65" : "1";
+}
+
+function paintStops() {
+    for (const btn of document.querySelectorAll("#qm-running .qm-row-stop")) paintStop(btn, btn.dataset.promptId);
+    if (panelOpen) renderLiveStage();
+    liveViewer?.render();
+}
+
+// Every button in root lights up when it is tapped, also when its effect takes a moment to show.
+// Capture phase: the button's own handler may stop the event or replace the button.
+function flashTaps(root) {
+    root.addEventListener("click", e => {
+        e.target.closest?.("button")?.animate(
+            [{ boxShadow: "inset 0 0 0 99px #ffffff99" }, { boxShadow: "inset 0 0 0 99px #ffffff00" }],
+            { duration: 500, easing: "ease-out" });
+    }, true);
+    return root;
 }
 
 // ---------------------------------------------------------------------------
@@ -317,7 +347,7 @@ function createPanel() {
 
     const pendingEl = document.createElement("div");
     pendingEl.id = "qm-pending";
-    pendingEl.style.cssText = `overflow-y: auto; flex: 1; padding: 0 10px 10px;`;
+    pendingEl.style.cssText = `flex-shrink:0; padding: 0 10px 10px;`;
 
     // Tabs: the live queue and the finished runs
     const tabs = document.createElement("div");
@@ -331,7 +361,8 @@ function createPanel() {
 
     const queueView = document.createElement("div");
     queueView.id = "qm-queue-view";
-    queueView.style.cssText = `display:flex;flex-direction:column;flex:1;min-height:0;`;
+    // Scrolls as a whole: an opened running run can be taller than the panel, and would hide the pending ones
+    queueView.style.cssText = `display:flex;flex-direction:column;flex:1;min-height:0;overflow-y:auto;`;
     queueView.append(savedSection, runningLabel, runningEl, pendingLabel, pendingEl);
 
     const historyView = document.createElement("div");
@@ -344,6 +375,7 @@ function createPanel() {
             </select>
             <select id="qm-filter-workflow" title="Workflow" style="${FILTER}flex:1 1 120px;min-width:0;">${workflowOptionsHtml([], null)}</select>
             <input id="qm-filter-q" type="search" placeholder="Search prompts" style="${FILTER}flex:1 1 140px;min-width:0;">
+            <button id="qm-filter-pinned" title="Show only pinned runs" style="${FILTER}cursor:pointer;">☆</button>
             <button id="qm-layout" title="Show as a grid of outputs" style="${FILTER}cursor:pointer;">▦</button>
             <div id="qm-compare-pick" style="display:none;width:100%;align-items:center;gap:8px;padding:4px 4px 4px 8px;border-radius:5px;background:#2a2547;color:#c9b8ff;font-size:12px;"></div>
         </div>
@@ -352,6 +384,7 @@ function createPanel() {
     historyView.querySelector("#qm-history-more").addEventListener("click", () =>
         loadMoreHistory().catch(e => console.warn("[QueueWorkbench] Failed to fetch history:", e)));
     historyView.querySelector("#qm-layout").addEventListener("click", () => setHistoryLayout(historyLayout === "grid" ? "list" : "grid"));
+    historyView.querySelector("#qm-filter-pinned").addEventListener("click", () => setPinnedFilter(!historyFilter.pinned));
     historyView.querySelector("#qm-filter-status").addEventListener("change", e => setHistoryFilter({ status: e.target.value }));
     historyView.querySelector("#qm-filter-workflow").addEventListener("change", e =>
         setHistoryFilter({ workflow: e.target.value === "" ? null : e.target.value.slice(1) }));
@@ -362,7 +395,7 @@ function createPanel() {
     });
 
     panel.append(header, createLiveStage(), statusBar, tabs, queueView, historyView);
-    document.body.appendChild(panel);
+    document.body.appendChild(flashTaps(panel));
     updateTabs();
 
     // Saved-section bulk actions
@@ -389,6 +422,7 @@ const STAGE_GRACE_MS      = 2000;   // how long the last frame stays after the r
 const STAGE_COLLAPSED_KEY = "qm.liveStageCollapsed";
 const STAGE_STOP          = "background:#8b0000;border:none;color:#fff;border-radius:4px;cursor:pointer;flex-shrink:0;";
 const STAGE_LIST_FLOOR    = "min(180px, 25vh)";   // how far the lists give way to the stage
+const STAGE_DETAIL_FLOOR  = "35vh";               // the same while a run's details are open in the list
 
 let stageRunId     = null;    // the run the stage last saw running...
 let stageItem      = null;    // ...and its queue entry, for the title
@@ -481,7 +515,8 @@ function setStageRoom(on, shortBy = 0) {
     for (const id of ["qm-queue-view", "qm-history-view"]) {
         const view = document.getElementById(id);
         if (!view) continue;
-        view.style.minHeight  = !on ? "" : shortBy > 0 ? `max(0px, ${STAGE_LIST_FLOOR} - ${shortBy}px)` : STAGE_LIST_FLOOR;
+        const floor = view.querySelector(".qm-row-detail") ? STAGE_DETAIL_FLOOR : STAGE_LIST_FLOOR;
+        view.style.minHeight  = !on ? "" : shortBy > 0 ? `max(0px, ${floor} - ${shortBy}px)` : floor;
         view.style.flexShrink = on ? "1000" : "";
     }
 }
@@ -551,9 +586,7 @@ function renderLiveStage() {
 
     const progress = running ? runningProgress(estimates, running) : null;
     for (const block of stage.querySelectorAll(".qm-stage-progress")) showProgress(block, progress);
-    const stop = stage.querySelector("#qm-stage-stop");
-    stop.disabled      = model.ended;
-    stop.style.opacity = model.ended ? "0.4" : "1";
+    paintStop(stage.querySelector("#qm-stage-stop"), model.promptId, model.ended);
     fitLiveStage(stage);
 }
 
@@ -677,8 +710,7 @@ function shortId(id) {
 // Falls back to a best-effort load of the API format prompt if not present
 // ---------------------------------------------------------------------------
 async function loadWorkflowFromItem(item) {
-    const extra_data = item[3];
-    const workflow   = extra_data?.extra_pnginfo?.workflow;
+    const workflow = runWorkflow(item);
 
     if (workflow) {
         // Full workflow format — load directly
@@ -1008,8 +1040,8 @@ function outputMedia(outputs) {
 // prompt_id, the queue time is stamped fresh and the live preview goes to clientId.
 function requeueBody(item, clientId) {
     const { client_id, create_time, qm_retry_of, ...extra } = structuredClone(item[3] || {});
-    const workflow = extra.extra_pnginfo?.workflow;
-    if (workflow) workflow.extra = { ...workflow.extra, qm_queued_at: Date.now() };
+    const workflow = runWorkflow(item);
+    if (workflow) extra.extra_pnginfo.workflow = { ...workflow, extra: { ...workflow.extra, qm_queued_at: Date.now() } };
     return { prompt: item[2], extra_data: extra, client_id: clientId, partial_execution_targets: item[4] };
 }
 
@@ -1047,14 +1079,53 @@ function guiPath(nodes, nodeId) {
     return path;
 }
 
-// Swaps the first widget value strictly equal to old; widgets_values is an array or, on VHS
-// nodes, an object. Only the first: a small seed can equal a later widget of the same node
-// (KSampler [seed, control, steps, cfg, …] with seed 1 and cfg 1). Returns true if swapped.
-function swapWidgetValue(values, old, seed) {
+// A GUI node keeps its widget values twice: widgets_values (an array or, on VHS nodes, an object)
+// and, since ComfyUI 0.49, widgets_values_named { name: value }, which is the one ComfyUI loads.
+// widgetNameAt: the name of widgets_values[index], undefined when the two can't be lined up.
+function widgetNameAt(node, index) {
+    if (!Array.isArray(node.widgets_values)) return index;
+    const names = Object.keys(node.widgets_values_named || {});
+    return names.length === node.widgets_values.length ? names[index] : undefined;
+}
+
+function setWidgetValue(node, index, value) {
+    const named = node.widgets_values_named;
+    const old   = node.widgets_values[index];
+    node.widgets_values[index] = structuredClone(value);
+    if (!named) return;
+    const name = widgetNameAt(node, index) ?? Object.keys(named).find(n => same(named[n], old));
+    if (name in named) named[name] = structuredClone(value);
+}
+
+// A copy of the run's workflow, null without one. Runs edited or re-rolled by older versions of
+// this panel have the new value only in widgets_values: the run's own inputs tell which copy is right.
+function runWorkflow(item) {
+    const workflow = structuredClone(item[3]?.extra_pnginfo?.workflow ?? null);
+    const nodes    = workflowNodes(workflow);
+    for (const [nodeId, { inputs } = {}] of Object.entries(item[2] || {})) {
+        const node  = guiPath(nodes, nodeId).at(-1);
+        const named = node?.widgets_values_named;
+        if (!named || !node.widgets_values) continue;
+        for (const [input, value] of Object.entries(inputs || {})) {
+            if (!(input in named) || isLink(value) || same(named[input], value)) continue;
+            const index = Object.keys(node.widgets_values).find(i => same(node.widgets_values[i], value)
+                && [input, undefined].includes(widgetNameAt(node, i)));
+            if (index !== undefined) named[input] = structuredClone(value);
+        }
+    }
+    return workflow;
+}
+
+// Swaps the node's first widget value strictly equal to old. Only the first: a small seed can equal
+// a later widget of the same node (KSampler [seed, control, steps, cfg, …] with seed 1 and cfg 1).
+// Returns true if swapped.
+function swapWidgetValue(node, old, seed) {
+    const values = node.widgets_values;
     if (!values || typeof values !== "object") return false;
     const key = Object.keys(values).find(k => values[k] === old);
-    if (key !== undefined) { values[key] = seed; return true; }
-    return false;
+    if (key === undefined) return false;
+    setWidgetValue(node, key, seed);
+    return true;
 }
 
 // Copies of a run's graph and workflow with every seed re-rolled: one new value per distinct
@@ -1063,7 +1134,7 @@ function swapWidgetValue(values, old, seed) {
 // if not). changed = re-rolled inputs; workflow is null for a run without one.
 function rerollSeeds(item, random = Math.random) {
     const prompt   = structuredClone(item[2] || {});
-    const workflow = structuredClone(item[3]?.extra_pnginfo?.workflow ?? null);
+    const workflow = runWorkflow(item);
     const nodes    = workflowNodes(workflow);
     const fresh    = new Map();   // old seed -> { seed, done: GUI nodes that already took it }
     let changed    = 0;
@@ -1076,7 +1147,7 @@ function rerollSeeds(item, random = Math.random) {
             changed++;
             for (const guiNode of guiPath(nodes, nodeId)) {
                 if (done.has(guiNode)) break;
-                if (swapWidgetValue(guiNode.widgets_values, old, seed)) {
+                if (swapWidgetValue(guiNode, old, seed)) {
                     done.add(guiNode);
                     break;
                 }
@@ -1115,6 +1186,7 @@ function historyQuery(filter, extra) {
     const params = new URLSearchParams(extra);
     if (filter.status) params.set("status", filter.status);
     if (filter.workflow !== null) params.set("workflow", filter.workflow);
+    if (filter.pinned) params.set("pinned", "1");
     if (filter.q.trim()) params.set("q", filter.q.trim());
     return params.toString();
 }
@@ -1229,6 +1301,27 @@ function revealDivergence(container) {
     }
 }
 
+// On touch screens a prompt box that scrolls by itself catches the finger (one long prompt took ~70
+// swipes to get past). There it only clips, with a button that shows the whole text in place.
+function unnestPrompts(detail) {
+    for (const box of detail.querySelectorAll(".qm-prompt")) {
+        box.style.overflowY = "hidden";
+        if (box.scrollHeight <= box.clientHeight) continue;
+        const clipped = box.style.maxHeight;
+        const more = document.createElement("button");
+        more.className = "qm-prompt-more";
+        more.style.cssText = `${BTN}width:100%;margin-top:4px;`;
+        more.textContent = "Show all";
+        more.addEventListener("click", () => {
+            const open = box.style.maxHeight === clipped;
+            box.style.maxHeight = open ? "none" : clipped;
+            more.textContent    = open ? "Show less" : "Show all";
+            if (!open) box.scrollIntoView({ block: "nearest" });   // the list was far down the long text
+        });
+        box.after(more);
+    }
+}
+
 let cardHideTimer = null;
 let cardItemId    = null; // prompt_id shown in the hover card
 
@@ -1241,7 +1334,7 @@ function detailCard() {
         // Moving from the row into the card keeps it open, so the prompt can be scrolled / selected
         card.addEventListener("mouseenter", () => clearTimeout(cardHideTimer));
         card.addEventListener("mouseleave", scheduleHideCard);
-        document.body.appendChild(card);
+        document.body.appendChild(flashTaps(card));
     }
     return card;
 }
@@ -1319,16 +1412,18 @@ function attachDetail(el, item, info, rerender, where, run = null) {
     el.addEventListener("click", () => {
         expandedId = expandedId === item[1] ? null : item[1];
         rerender();
+        renderLiveStage();   // open details get more room
     });
     if (expandedId === item[1]) {
         const detail = document.createElement("div");
+        detail.className = "qm-row-detail";
         detail.style.cssText = "width:100%;margin-top:8px;padding-top:10px;border-top:1px solid #3a3a3a;font-size:12px;color:#bbb;cursor:auto;user-select:text;";
         detail.innerHTML = detailHtml(item, info, where, run);
         wireDetailButtons(detail, item, run);
         // Scrolling / selecting the prompt shouldn't collapse the row
         detail.addEventListener("click", e => e.stopPropagation());
         el.appendChild(detail);
-        requestAnimationFrame(() => revealDivergence(detail));
+        requestAnimationFrame(() => { unnestPrompts(detail); revealDivergence(detail); });
     }
 }
 
@@ -1388,7 +1483,7 @@ function diffWidgets(before, after) {
 // Returns { prompt, workflow, applied } or null when nothing applies.
 function patchRun(item, changes, widgetChanges, force = false) {
     const prompt   = structuredClone(item[2] || {});
-    const workflow = structuredClone(item[3]?.extra_pnginfo?.workflow || {});
+    const workflow = runWorkflow(item) ?? {};
     const applied  = changes.filter(c => {
         const inputs = prompt[c.nodeId]?.inputs;
         if (!inputs || !(c.input in inputs) || !(force || same(inputs[c.input], c.old))) return false;
@@ -1398,8 +1493,9 @@ function patchRun(item, changes, widgetChanges, force = false) {
     if (applied.length === 0) return null;
     const nodes = workflowNodes(workflow);
     for (const c of widgetChanges) {
-        const values = nodes.get(c.key)?.widgets_values;
-        if (values && c.index in values && (force || same(values[c.index], c.old))) values[c.index] = structuredClone(c.new);
+        const node   = nodes.get(c.key);
+        const values = node?.widgets_values;
+        if (values && c.index in values && (force || same(values[c.index], c.old))) setWidgetValue(node, c.index, c.new);
     }
     return { prompt, workflow, applied };
 }
@@ -1437,14 +1533,15 @@ function carryBack(workflow, widgetChanges, overwrite = new Set()) {
     const nodes   = workflowNodes(patched);
     const applied = [], conflicts = [], missing = [];
     for (const c of widgetChanges) {
-        const values = nodes.get(c.key)?.widgets_values;
+        const node   = nodes.get(c.key);
+        const values = node?.widgets_values;
         if (!values || typeof values !== "object" || !(c.index in values)) { missing.push(c); continue; }
         const current = values[c.index];
         if (same(current, c.new)) continue;
         const conflict = !same(current, c.old);
         if (conflict) conflicts.push({ change: c, current });
         if (conflict && !overwrite.has(changeId(c))) continue;
-        values[c.index] = structuredClone(c.new);
+        setWidgetValue(node, c.index, c.new);
         applied.push(c);
     }
     return { workflow: patched, applied, conflicts, missing };
@@ -1622,13 +1719,31 @@ function editTabName(item, where) {
     return `✎ ${where ?? ""} ${workflowName(item) || "queued run"} (${item[1].slice(0, 8)})`.replace(/\s+/g, " ");
 }
 
-// Runs an edit may be copied into: same workflow, not the run itself, not open in an edit tab
-// of their own (its Update would overwrite the copy), and never runs without a workflow
-// identity (prompts queued by scripts would all match each other)
-function siblingCandidates(item, pending, editingIds) {
+// Runs an edit may be copied into: [{ item, patch, other }]. Not the run itself, not one open in an
+// edit tab of its own (its Update would overwrite the copy), and never runs without a workflow
+// identity (prompts queued by scripts would all match each other).
+// other = false: same workflow, still has the old values. other = true: it has its own values, or is
+// of another workflow with the same nodes; the edit overwrites them, so the dialog leaves it unticked.
+// Seeds are never copied over other ones.
+function siblingPatches(item, pending, editingIds, changes, widgetChanges) {
     const key = groupKey(item);
     if (key == null) return [];
-    return pending.filter(it => it[1] !== item[1] && !editingIds.has(it[1]) && groupKey(it) === key);
+    const seeds   = changes.filter(c => isSeed(c.input, c.new));
+    const shared  = changes.filter(c => !seeds.includes(c));
+    const widgets = widgetChanges.filter(w => !seeds.some(c => same(c.old, w.old) && same(c.new, w.new)));
+    const takes   = it => shared.every(c => {
+        const node = it[2]?.[c.nodeId];
+        return node && node.class_type === item[2][c.nodeId]?.class_type && c.input in (node.inputs || {}) && !isLink(node.inputs[c.input]);
+    });
+    const found = [];
+    for (const it of pending) {
+        if (it[1] === item[1] || editingIds.has(it[1]) || groupKey(it) == null) continue;
+        const patch = groupKey(it) === key ? patchRun(it, changes, widgetChanges) : null;
+        if (patch) found.push({ item: it, patch, other: false });
+        else if (takes(it) && shared.some(c => !same(it[2][c.nodeId].inputs[c.input], c.new)))
+            found.push({ item: it, patch: patchRun(it, shared, widgets, true), other: true });
+    }
+    return found;
 }
 
 async function editQueuedRun(item) {
@@ -1638,7 +1753,7 @@ async function editQueuedRun(item) {
         return;
     }
     if (openingEdits.has(item[1])) return;
-    const workflow = item[3]?.extra_pnginfo?.workflow;
+    const workflow = runWorkflow(item);
     if (!workflow) {
         toast("warn", "Can't edit this run", "It was queued without a workflow, for example by a script.");
         return;
@@ -1719,7 +1834,7 @@ function showDialog(title, bodyHtml, buttons, cancelValue = null, onMount = null
         dialog.querySelectorAll("button[data-i]").forEach(btn =>
             btn.addEventListener("click", () => close(buttons[+btn.dataset.i].value(dialog))));
         document.addEventListener("keydown", onKey, true);
-        document.body.appendChild(overlay);
+        document.body.appendChild(flashTaps(overlay));
         onMount?.(dialog);
         (dialog.querySelector("button[data-primary]") || dialog.querySelector("button"))?.focus({ preventScroll: true });
     });
@@ -1730,24 +1845,27 @@ function showDialog(title, bodyHtml, buttons, cancelValue = null, onMount = null
 function chooseUpdate(session, prompt, changes, siblings, carry) {
     const info  = groupInfo(pendingSorted());
     const where = queuePosition(session.promptId);
-    const rows  = siblings.map((s, i) => {
+    const row   = s => {
         const thumb = info.get(s.item[1])?.thumbs[0];
         const gets  = [...new Set(s.patch.applied.map(c => changeName(c, prompt)))].join(", ");
+        const from  = groupKey(s.item) === groupKey(session.item) ? "" : ` · ${workflowName(s.item) ?? "another workflow"}`;
         return `
             <label style="display:flex;align-items:center;gap:10px;padding:5px 0;cursor:pointer;">
-                <input type="checkbox" data-i="${i}" checked style="accent-color:#a78bfa;">
+                <input type="checkbox" data-i="${siblings.indexOf(s)}" ${s.other ? "" : "checked "}style="accent-color:#a78bfa;">
                 <span style="width:30px;color:#aaa;">${queuePosition(s.item[1])}</span>
                 ${thumb ? thumbHtml({ ...thumb, shared: false }, 32, "#3a3a3a") : ""}
-                <span style="color:#999;font-size:12px;min-width:0;">gets ${esc(gets)}</span>
+                <span style="color:#999;font-size:12px;min-width:0;">gets ${esc(gets)}${esc(from)}</span>
             </label>`;
-    }).join("");
+    };
+    const rows  = (title, list) => !list.length ? "" : `
+            <div style="color:#999;margin-bottom:4px;">${title}</div>
+            <div style="max-height:30vh;overflow-y:auto;margin-bottom:10px;">${list.map(row).join("")}</div>`;
     const ticked = !!carry && rememberedCarry();
     const body = `
         <div style="color:#999;">You changed</div>
         <ul style="margin:4px 0 12px 18px;padding:0;color:#ddd;">${changes.map(c => `<li>${esc(changeLabel(c, prompt))}</li>`).join("")}</ul>
-        ${siblings.length ? `
-            <div style="color:#999;margin-bottom:4px;">Also apply to the queued runs of this workflow that still have the old values</div>
-            <div style="max-height:40vh;overflow-y:auto;">${rows}</div>` : ""}
+        ${rows("Also apply to the queued runs of this workflow that still have the old values", siblings.filter(s => !s.other))}
+        ${rows("Other queued runs have their own values here. Tick a run to overwrite them", siblings.filter(s => s.other))}
         ${carry ? carryHtml(carry, ticked) : ""}`;
     const checked  = dlg => siblings.filter((s, i) => dlg.querySelector(`input[data-i="${i}"]`).checked);
     const carrying = dlg => !!carry && dlg.querySelector(".qm-carry").checked;
@@ -1759,7 +1877,7 @@ function chooseUpdate(session, prompt, changes, siblings, carry) {
     return showDialog(`Update queued run ${where}`, body, [
         { label: "Back to editing", value: () => null },
         { label: `Only ${where}`, value: () => ({ siblings: [], carry: null }) },
-        { label: updateLabel(siblings.length + 1, where, ticked), primary: true, value: chosen },
+        { label: updateLabel(siblings.filter(s => !s.other).length + 1, where, ticked), primary: true, value: chosen },
     ], null, dlg => {
         const primary = dlg.querySelector("button[data-primary]");
         dlg.addEventListener("change", () => {
@@ -1816,9 +1934,7 @@ async function updateQueuedRun(session) {
             return;
         }
         const widgetChanges = structural ? [] : diffWidgets(session.baseline.workflow, workflow);
-        const siblings = structural ? [] : siblingCandidates(current, pendingSorted(), new Set(editSessions.keys()))
-            .map(it => ({ item: it, patch: patchRun(it, changes, widgetChanges) }))
-            .filter(s => s.patch);
+        const siblings = structural ? [] : siblingPatches(current, pendingSorted(), new Set(editSessions.keys()), changes, widgetChanges);
         const carry = structural ? null : await carryPlan(current, widgetChanges, changes, output);
         let choice  = { siblings: [], carry: null };
         if (siblings.length || carry) {
@@ -1890,7 +2006,7 @@ function editBar() {
         const session = editSessionFor(workflowStore()?.activeWorkflow);
         if (session) closeEditTab(session);
     });
-    document.body.appendChild(bar);
+    document.body.appendChild(flashTaps(bar));
     return bar;
 }
 
@@ -2188,7 +2304,7 @@ function renderQueueRows() {
                         ${nameHtml(workflowName(item))}
                     </span>
                 </span>
-                <button data-prompt-id="${esc(id)}" onclick="event.stopPropagation();window._qmInterrupt(this.dataset.promptId)" style="background:#8b0000;border:none;color:#fff;border-radius:4px;padding:2px 8px;cursor:pointer;font-size:11px;flex-shrink:0;">Interrupt</button>
+                <button class="qm-row-stop" data-prompt-id="${esc(id)}" onclick="event.stopPropagation();window._qmInterrupt(this.dataset.promptId)" style="background:#8b0000;border:none;color:#fff;border-radius:4px;padding:2px 8px;cursor:pointer;font-size:11px;flex-shrink:0;">Interrupt</button>
                 <div class="qm-run-progress" style="display:none;width:100%;margin-top:5px;">
                     <div style="height:3px;background:#2a3a2a;border-radius:2px;overflow:hidden;"><div class="qm-run-bar" style="height:100%;width:0;background:#6f6;border-radius:2px;"></div></div>
                     <div class="qm-run-label" style="margin-top:3px;font-size:10px;color:#6a6;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"></div>
@@ -2196,6 +2312,7 @@ function renderQueueRows() {
                 ${chipsRowHtml(chips)}
             `;
 
+            paintStop(el.querySelector(".qm-row-stop"), id);
             el.querySelector(".qm-load-workflow")?.addEventListener("click", async (e) => {
                 e.stopPropagation();
                 await loadWorkflowFromItem(item);
@@ -2307,7 +2424,7 @@ let historyMoreBusy = false;
 let varyBusy        = false; // true while a ×N series is posting, so overlapping clicks don't stack
 let lastHistoryKey  = null;
 let historyLayout   = "list";   // "list" | "grid" (☰ / ▦), this session only
-let historyFilter   = { status: "", workflow: null, q: "" };   // workflow: null = all, "" = the unnamed runs
+let historyFilter   = { status: "", workflow: null, q: "", pinned: false };   // workflow: null = all, "" = the unnamed runs
 let historyWorkflows   = [];    // [{ name, count }] for the workflow filter
 let historySearchTimer = null;
 const HISTORY_CLIENT_CAP = 200; // matches the backend's HISTORY_LIMIT (unpinned runs); keeps the client list from growing forever
@@ -2384,11 +2501,21 @@ function setHistoryFilter(change) {
     refreshHistory();
 }
 
+// ☆ / ★ in the filter bar. A run unpinned while it is on stays listed until the next change, so a mis-tap can be undone.
+function setPinnedFilter(pinned) {
+    const toggle = document.getElementById("qm-filter-pinned");
+    toggle.textContent = pinned ? "★" : "☆";
+    toggle.title       = pinned ? "Show all runs" : "Show only pinned runs";
+    toggle.style.color = pinned ? PINNED_COLOR : "#ddd";
+    setHistoryFilter({ pinned });
+}
+
 function clearHistoryFilter() {
     clearTimeout(historySearchTimer);
     document.getElementById("qm-filter-status").value = "";
     document.getElementById("qm-filter-q").value = "";
-    setHistoryFilter({ status: "", workflow: null, q: "" });
+    historyFilter = { status: "", workflow: null, q: "", pinned: false };
+    setPinnedFilter(false);
     renderWorkflowFilter();
 }
 
@@ -2595,7 +2722,7 @@ function renderHistory() {
     more.style.display = historyMore ? "block" : "none";
     list.innerHTML = "";
     if (historyRuns.length === 0) {
-        const filtered = historyFilter.status || historyFilter.workflow !== null || historyFilter.q.trim();
+        const filtered = historyFilter.status || historyFilter.workflow !== null || historyFilter.q.trim() || historyFilter.pinned;
         const text = !historyLoaded
             ? (historyError ? "Couldn't load the history. Restart ComfyUI if you just updated." : "Loading…")
             : filtered
@@ -2837,7 +2964,7 @@ function openViewer(items, index) {
     next.addEventListener("click", () => show(index + 1));
     overlay.querySelector(".qm-viewer-close").addEventListener("click", close);
     window.addEventListener("keydown", onKey, true);
-    document.body.appendChild(overlay);
+    document.body.appendChild(flashTaps(overlay));
     show(index);
 }
 
@@ -2922,8 +3049,7 @@ function openLiveViewer() {
         const name = item && workflowName(item);
         title.textContent = `● ${run.ended ? endLabel(outcome) : "Live"} · ${shortId(run.runId)}${name ? ` · ${name}` : ""}`;
         title.style.color = run.ended ? (STATUS_MARKS[outcome]?.color ?? "#888") : "#c9b8ff";
-        stop.disabled      = run.ended;
-        stop.style.opacity = run.ended ? "0.4" : "1";
+        paintStop(stop, run.runId, run.ended);
         showProgress(progress, running ? runningProgress(estimates, running) : null);
     };
     const render = () => {
@@ -2966,7 +3092,7 @@ function openLiveViewer() {
     stop.addEventListener("click", () => window._qmInterrupt(run.runId));
     overlay.querySelector(".qm-live-close").addEventListener("click", close);
     window.addEventListener("keydown", onKey, true);
-    document.body.appendChild(overlay);
+    document.body.appendChild(flashTaps(overlay));
 
     // The stage's current frame goes in until the next live one; a run that has just ended has no more
     const shown = document.getElementById("qm-stage-img");
@@ -3193,7 +3319,7 @@ function openCompare(x, y) {
     overlay.querySelectorAll("[data-side]").forEach(el =>
         el.addEventListener("click", () => openViewer(viewerItems([a, b][el.dataset.side]), +el.dataset.index)));
     document.addEventListener("keydown", onKey, true);
-    document.body.appendChild(overlay);
+    document.body.appendChild(flashTaps(overlay));
 }
 
 // ---------------------------------------------------------------------------
@@ -3319,7 +3445,7 @@ let touchDrag = null; // { el, id, pointerId, x, y, startY, startScroll, maxScro
 function onHandlePointerDown(e) {
     if (e.pointerType !== "touch" || touchDrag) return;
     const el   = e.currentTarget.closest("[data-prompt-id]");
-    const list = document.getElementById("qm-pending");
+    const list = document.getElementById("qm-queue-view");   // what scrolls
     e.currentTarget.setPointerCapture(e.pointerId);
     e.currentTarget.addEventListener("pointermove", onHandlePointerMove);
     e.currentTarget.addEventListener("pointerup", onHandlePointerUp);
@@ -3333,7 +3459,7 @@ function startTouchDrag() {
     touchDrag.active = true;
     // The dragged row's own translateY grows the list's scrollHeight, so the real limit has to be
     // captured now, before any transform is applied, or auto-scroll would chase a moving target
-    const list = document.getElementById("qm-pending");
+    const list = document.getElementById("qm-queue-view");   // what scrolls
     touchDrag.maxScroll = list.scrollHeight - list.clientHeight;
     navigator.vibrate?.(10);
     // Click-through so elementFromPoint finds the row underneath; pointer capture keeps the events coming
@@ -3343,7 +3469,7 @@ function startTouchDrag() {
 
 // Keep the dragged row under the finger (also while the list auto-scrolls) and mark the target
 function placeTouchDrag() {
-    const list = document.getElementById("qm-pending");
+    const list = document.getElementById("qm-queue-view");   // what scrolls
     touchDrag.el.style.transform = `translateY(${touchDrag.y - touchDrag.startY + list.scrollTop - touchDrag.startScroll}px)`;
     const row = document.elementFromPoint(touchDrag.x, touchDrag.y)?.closest("#qm-pending [data-prompt-id]");
     markDropTarget(row && row !== touchDrag.el ? row : null);
@@ -3365,7 +3491,7 @@ function onHandlePointerMove(e) {
 
 function autoScrollTouchDrag() {
     if (!touchDrag?.active) return;
-    const list = document.getElementById("qm-pending");
+    const list = document.getElementById("qm-queue-view");   // what scrolls
     const box  = list.getBoundingClientRect();
     const step = !touchDrag.armed ? 0 : touchDrag.y < box.top + 40 ? -8 : touchDrag.y > box.bottom - 40 ? 8 : 0;
     if (step) {
@@ -3420,6 +3546,7 @@ async function refreshQueue() {
         const [data] = await Promise.all([fetchQueue(), refreshFreeze(), panelOpen || liveViewerOpen ? refreshEstimates() : null]);
         queueData = data;
         const running = (queueData.queue_running || [])[0] || null;
+        if (interrupting?.id !== running?.[1]) interrupting = null;
         if (panelOpen) trackStageRun(running);   // an answer that lands after the panel closed must not start tracking again
         if (running && !isGenerating) {
             isGenerating     = true;
@@ -3917,7 +4044,15 @@ function stopPreviewPolling() {
 
 // Expose interrupt for inline button
 window._qmInterrupt = async (promptId) => {
-    await interruptRun(promptId);
+    interrupting = { id: promptId, failed: false };
+    paintStops();
+    try {
+        await interruptRun(promptId);
+    } catch (e) {
+        console.error("[QueueWorkbench] interrupt failed:", e);
+        interrupting = { id: promptId, failed: true };
+        paintStops();
+    }
     await refreshQueue();
 };
 

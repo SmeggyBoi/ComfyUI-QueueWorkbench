@@ -17,9 +17,9 @@ const fire = (type, detail) => (listeners[type] || []).forEach(fn => fn({ detail
 // The poll's timers run at once, so a test doesn't wait out the 500 ms between polls
 const soon = (fn) => globalThis.setTimeout(fn, 0);
 const { previewImage, shouldPollFrames, stageModel, collapsedPref, setCollapsedPref, interruptRun, STAGE_COLLAPSED_KEY, endLabel, viewerRunStep,
-        openLiveViewer, setLiveFrame, createLiveStage, viewer, stageRuns, polling } = new Function("app", "api", "setTimeout", src + `
+        openLiveViewer, setLiveFrame, createLiveStage, flashTaps, viewer, stageRuns, polling } = new Function("app", "api", "setTimeout", src + `
 return { previewImage, shouldPollFrames, stageModel, collapsedPref, setCollapsedPref, interruptRun, STAGE_COLLAPSED_KEY, endLabel, viewerRunStep,
-    openLiveViewer, setLiveFrame, createLiveStage, viewer: { open: () => liveViewerOpen, refreshing: () => !!pollTimer }, stageRuns: {
+    openLiveViewer, setLiveFrame, createLiveStage, flashTaps, viewer: { open: () => liveViewerOpen, refreshing: () => !!pollTimer }, stageRuns: {
     track: trackStageRun, last: () => lastRun, id: () => stageRunId, reset: resetLiveStage,
     render: renderLiveStage, refresh: refreshQueue, setQueue(q) { queueData = q; },
 }, polling: {
@@ -622,6 +622,56 @@ test("opened in the grace period, the viewer shows how the run ended right away"
     });
 });
 
+test("Interrupt says that the tap has arrived until the run is gone, or that it failed", async () => {
+    await withViewer(async ({ dom, queue, view }) => {
+        queue.set(running);
+        dom["qm-live-stage"].dataset.promptId = running[1];
+        polling.setState({ isGenerating: true, panelOpen: true });
+        openLiveViewer();
+        const stop      = view().found[".qm-live-stop"];
+        const stageStop = stubElement();
+        const others    = dom["qm-live-stage"].querySelector;
+        dom["qm-live-stage"].querySelector = (sel) => sel === "#qm-stage-stop" ? stageStop : others(sel);
+        const answers = (interrupt) => async (url) => url === "/interrupt" ? interrupt
+            : { ok: true, json: async () => url === "/queue" ? queueOf(running) : { paused: false, editing: [] } };
+        assert.equal(stop.textContent, "Interrupt");
+
+        let answer;
+        api.fetchApi = answers(new Promise(resolve => { answer = resolve; }));
+        const sent = window._qmInterrupt(running[1]);
+        assert.equal(stop.textContent, "Interrupting…", "before the server has answered");
+        assert.equal(stageStop.textContent, "Interrupting…");
+        assert.equal(stop.disabled, false, "it can be sent again");
+        answer({ ok: true });
+        await sent;
+        assert.equal(stop.textContent, "Interrupting…", "the run is still finishing its step");
+
+        api.fetchApi = answers({ ok: false, status: 500 });
+        await window._qmInterrupt(running[1]);
+        assert.equal(stop.textContent, "Failed, tap again");
+        assert.equal(stageStop.textContent, "Failed, tap again");
+
+        api.fetchApi = answers({ ok: true });
+        await window._qmInterrupt(running[1]);
+        queue.set(next);
+        api.fetchApi = async (url) => ({ ok: true, json: async () => url === "/queue" ? queueOf(next) : { paused: false, editing: [] } });
+        await stageRuns.refresh();
+        assert.equal(stop.textContent, "Interrupt", "the next run isn't being interrupted");
+    });
+});
+
+test("a tap lights up the button it hit, and only a button", () => {
+    let listener, capture;
+    flashTaps({ addEventListener(type, fn, options) { assert.equal(type, "click"); listener = fn; capture = options; } });
+    assert.equal(capture, true, "the button's own handler may stop the event");
+    const lit = [];
+    const button = { animate: (frames) => lit.push(frames.length) };
+    listener({ target: { closest: (selector) => selector === "button" ? button : null } });
+    listener({ target: { closest: () => null } });
+    listener({ target: {} });
+    assert.deepEqual(lit, [2]);
+});
+
 test("a run that starts while the viewer is open takes it over: new label, empty frame, Interrupt for the new run", async () => {
     await withViewer(async ({ dom, queue, view }) => {
         queue.set(running);
@@ -860,7 +910,8 @@ function laidOutStage({ panelHeight, listBottom }) {
     stage.parentElement = { clientHeight: panelHeight, scrollHeight: listBottom + 200 };
     stage.querySelector = (sel) => sel === "#qm-stage-media" ? media : { style: {}, textContent: "" };
     stage.querySelectorAll = () => [];
-    Object.assign(dom["qm-queue-view"], { offsetTop: listBottom - 98, offsetHeight: 98 });
+    Object.assign(dom["qm-queue-view"], { offsetTop: listBottom - 98, offsetHeight: 98, querySelector: () => null });
+    dom["qm-history-view"].querySelector = () => null;
     return dom;
 }
 
@@ -872,6 +923,17 @@ test("only the preview gives way: the stage keeps room for its top line, progres
         assert.equal(dom["qm-live-stage"].style.minHeight, "100px");
         assert.equal(dom["qm-live-stage"].style.flexShrink, "", "measured unshrunk, then left to shrink again");
         assert.equal(dom["qm-queue-view"].style.minHeight, "min(180px, 25vh)", "room enough: the lists keep their floor");
+    });
+});
+
+test("a list with a run's details open gets more room, the other list keeps its floor", async () => {
+    const dom = laidOutStage({ panelHeight: 600, listBottom: 560 });
+    dom["qm-queue-view"].querySelector = sel => sel === ".qm-row-detail" ? {} : null;
+    await withDom(dom, () => {
+        stageRuns.setQueue(queueOf(running));
+        stageRuns.render();
+        assert.equal(dom["qm-queue-view"].style.minHeight, "35vh");
+        assert.equal(dom["qm-history-view"].style.minHeight, "min(180px, 25vh)");
     });
 });
 

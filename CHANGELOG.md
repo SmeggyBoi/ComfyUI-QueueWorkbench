@@ -6,6 +6,15 @@
 - Tap the preview for a full-screen live view: it keeps updating, zooms like the gallery viewer (pinch, double-tap, drag) and has progress and a big *Interrupt* at the bottom. When the run ends it stays on the last frame and says *Finished*, *Interrupted* or *Failed*; a run that starts meanwhile takes it over. ✕ or Esc closes it, and it keeps working if the panel closes under it.
 - Other devices ask for frames only while the panel or the full-screen view is open and download them only when they changed. The server keeps at most 50 frames per step.
 - Previews from core ComfyUI (not only from Video Helper Suite and the WanVideo wrapper) now reach other devices, including for runs queued by scripts.
+- Previews from KJNodes' *Model Preview Override* show in the live stage and the full-screen view, also when it suppresses the default preview.
+- History: ☆ in the filter bar shows only the pinned runs, together with the status, workflow and text filters.
+- Phones: the queue list scrolls as a whole, so an opened run's details and the pending runs below it can always be reached while the live preview is up. The preview makes room while details are open, and long prompts have a *Show all* button instead of a scroll box of their own.
+- Notifications: `ntfy_quiet_seconds: 0` notifies right away; the unfinished passes of a VHS meta-batch no longer count as finished runs for the notification.
+- Fixed: on ComfyUI 0.49 the queue could stand still for up to 17 minutes after *Resume*, a finished edit or *Unfreeze*, when the running job had ended in the meantime.
+- Fixed: runs queued after *Restore* went ahead of the restored ones.
+- Buttons light up when tapped, and *Interrupt* says *Interrupting…* until the run has stopped (ComfyUI finishes its current step first).
+- Fixed: on ComfyUI 0.49 an edited run, and a run queued with 🎲, opened with its old values (its settings and its render were right). ComfyUI now keeps widget values twice in a workflow and only one copy was changed. Runs already in the queue or the history are repaired when they are opened, edited or queued again. For the same reason the *Update* dialog often didn't offer the other runs.
+- The *Update* dialog also lists queued runs that have their own value for the changed setting, or that come from another tab or workflow with the same node. They are not ticked: tick them to overwrite.
 - README: how to get sharp previews (`--preview-method taesd` plus the TAE decoders in `models/vae_approx`).
 
 ## 1.2.0

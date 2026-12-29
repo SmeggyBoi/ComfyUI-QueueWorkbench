@@ -8,8 +8,8 @@ globalThis.document = { getElementById: () => null, addEventListener() {}, remov
 // Mutable stand-ins: tests give app a workflow store / toast and api a fetchApi
 const app = { registerExtension() {} };
 const api = { addEventListener() {} };
-const { diffPrompts, diffWidgets, patchRun, changeLabel, editedRunPayload, editTabName, siblingCandidates, validationMessage, resubmitBody, detailHtml, groupInfo, slotShifts, markDropTarget, trackDropTarget, reorderedIds, onDragStart, onDragEnd, sourceWorkflow, carryBack, widgetChangeName, updateLabel, carryHtml, carryToWorkflow, refreshWorkflowNames, carryPlan, carryNote } = new Function("app", "api",
-    src + "\nreturn { diffPrompts, diffWidgets, patchRun, changeLabel, editedRunPayload, editTabName, siblingCandidates, validationMessage, resubmitBody, detailHtml, groupInfo, slotShifts, markDropTarget, trackDropTarget, reorderedIds, onDragStart, onDragEnd, sourceWorkflow, carryBack, widgetChangeName, updateLabel, carryHtml, carryToWorkflow, refreshWorkflowNames, carryPlan, carryNote };")(app, api);
+const { diffPrompts, diffWidgets, patchRun, changeLabel, editedRunPayload, editTabName, siblingPatches, loadWorkflowFromItem, runWorkflow, validationMessage, resubmitBody, detailHtml, groupInfo, slotShifts, markDropTarget, trackDropTarget, reorderedIds, onDragStart, onDragEnd, sourceWorkflow, carryBack, widgetChangeName, updateLabel, carryHtml, carryToWorkflow, refreshWorkflowNames, carryPlan, carryNote } = new Function("app", "api",
+    src + "\nreturn { diffPrompts, diffWidgets, patchRun, changeLabel, editedRunPayload, editTabName, siblingPatches, loadWorkflowFromItem, runWorkflow, validationMessage, resubmitBody, detailHtml, groupInfo, slotShifts, markDropTarget, trackDropTarget, reorderedIds, onDragStart, onDragEnd, sourceWorkflow, carryBack, widgetChangeName, updateLabel, carryHtml, carryToWorkflow, refreshWorkflowNames, carryPlan, carryNote };")(app, api);
 
 const TEXT = "summary: a woman walks through a sunlit flower shop, smiling at the camera";
 function run(id, { seed = 1, text = TEXT, steps = 12, lora = true } = {}) {
@@ -72,11 +72,86 @@ test("edit tab names are unique per run even when position and workflow match", 
     assert.notEqual(editTabName(a, "#3"), editTabName(b, "#3"));
 });
 
-test("sibling candidates: same workflow only, never runs without a workflow, never runs open in another edit tab", () => {
-    const a = named("a", "Portrait"), b = named("b", "Portrait"), c = named("c", "Portrait"), d = named("d", "Landscape");
-    const api1 = [0, "x", {}, {}, []], api2 = [0, "y", {}, {}, []];
-    assert.deepEqual(siblingCandidates(a, [a, b, c, d], new Set(["c"])).map(it => it[1]), ["b"]);
-    assert.deepEqual(siblingCandidates(api1, [api1, api2], new Set()), []);
+// The edit from item to its changed copy, as updateQueuedRun() hands it to siblingPatches()
+const offered = (item, after, pending, editing = []) => siblingPatches(item, pending, new Set(editing), diffPrompts(item[2], after[2]).changes,
+    diffWidgets(item[3].extra_pnginfo?.workflow, after[3].extra_pnginfo?.workflow));
+const retext = (item, text) => edit(item, (p, w) => { p["5"].inputs.text = text; w.nodes[0].widgets_values[0] = text; });
+
+test("an edit goes to runs of its workflow with the old value; runs with their own value or of another workflow are only offered", () => {
+    const a = named("a", "Portrait"), b = named("b", "Portrait", { seed: 2 }), c = named("c", "Portrait"), d = named("d", "Landscape"),
+          own = named("own", "Portrait", { text: "a different text", seed: 5 });
+    const found = offered(a, retext(a, "new text"), [a, b, c, d, own], ["c"]);
+    assert.deepEqual(found.map(s => [s.item[1], s.other]), [["b", false], ["d", true], ["own", true]], "not the run itself, not one open in its own edit tab");
+    for (const { patch } of found) {
+        assert.equal(patch.prompt["5"].inputs.text, "new text");
+        assert.equal(patch.workflow.nodes[0].widgets_values[0], "new text");
+    }
+    assert.equal(found[2].patch.prompt["20"].inputs.seed, 5, "the rest of the run stays its own");
+    assert.equal(own[2]["5"].inputs.text, "a different text", "nothing changes before the dialog is answered");
+});
+
+test("not offered: runs that already have the value, another node under that id, a linked input, runs without a workflow", () => {
+    const a = named("a", "Portrait"), after = retext(a, "new text");
+    const has = named("has", "Portrait", { text: "new text" }), linked = named("linked", "Portrait"), otherNode = named("node", "Landscape");
+    linked[2]["5"].inputs.text = ["7", 0];
+    otherNode[2]["5"].class_type = "Note";
+    assert.deepEqual(offered(a, after, [has, linked, otherNode, [0, "x", structuredClone(a[2]), {}, []]]), []);
+    const api1 = [0, "x", structuredClone(a[2]), {}, []];
+    assert.deepEqual(offered(api1, [0, "x", after[2], {}, []], [api1, [0, "y", structuredClone(a[2]), {}, []]]), []);
+});
+
+test("a seed is never offered to runs with another one, also not along with another change", () => {
+    const a = named("a", "Portrait"), own = named("own", "Portrait", { text: "a different text", seed: 5 });
+    const seeded = edit(a, (p, w) => { p["20"].inputs.seed = 99; w.nodes[1].widgets_values[0] = 99; });
+    assert.deepEqual(offered(a, seeded, [own]), []);
+    const [{ patch }] = offered(a, retext(seeded, "new text"), [own]);
+    assert.equal(patch.prompt["5"].inputs.text, "new text");
+    assert.equal(patch.prompt["20"].inputs.seed, 5);
+    assert.equal(patch.workflow.nodes[1].widgets_values[0], 5);
+});
+
+// ComfyUI 0.49 saves the values by name too, and loads those
+const withNames = item => edit(item, (p, w) => {
+    w.nodes[0].widgets_values_named = { text: w.nodes[0].widgets_values[0] };
+    w.nodes[1].widgets_values_named = { seed: w.nodes[1].widgets_values[0], control_after_generate: "randomize" };
+    w.nodes[2].widgets_values_named = { value: w.nodes[2].widgets_values[0], control_after_generate: "fixed" };
+});
+
+test("an edit changes both copies of a widget value: in the run, its siblings and the workflow", () => {
+    const a = withNames(named("a", "Portrait")), b = withNames(named("b", "Portrait", { seed: 2 }));
+    const after = edit(a, (p, w) => { p["5"].inputs.text = w.nodes[0].widgets_values[0] = w.nodes[0].widgets_values_named.text = "new text"; });
+    const { changes } = diffPrompts(a[2], after[2]);
+    const widgetChanges = diffWidgets(a[3].extra_pnginfo.workflow, after[3].extra_pnginfo.workflow);
+    assert.equal(widgetChanges.length, 1, "listed once");
+    const own = editedRunPayload(a, after[2], after[3].extra_pnginfo.workflow, changes, widgetChanges, false).workflow;
+    const [{ patch }] = siblingPatches(a, [b], new Set(), changes, widgetChanges);
+    const carried = carryBack(a[3].extra_pnginfo.workflow, widgetChanges).workflow;
+    for (const w of [own, patch.workflow, carried]) {
+        assert.equal(w.nodes[0].widgets_values[0], "new text");
+        assert.equal(w.nodes[0].widgets_values_named.text, "new text");
+    }
+    assert.equal(patch.workflow.nodes[1].widgets_values_named.seed, 2);
+});
+
+test("a run edited before both copies were kept in step opens with what it renders", async () => {
+    const stale = withNames(named("a", "Portrait"));
+    stale[2]["5"].inputs.text = stale[3].extra_pnginfo.workflow.nodes[0].widgets_values[0] = "edited text";
+    stale[2]["20"].inputs.seed = stale[3].extra_pnginfo.workflow.nodes[1].widgets_values[0] = 7;
+    const before = structuredClone(stale);
+    let opened;
+    app.loadGraphData = async w => { opened = w; };
+    await loadWorkflowFromItem(stale);
+    assert.equal(opened.nodes[0].widgets_values_named.text, "edited text");
+    assert.deepEqual(opened.nodes[1].widgets_values_named, { seed: 7, control_after_generate: "randomize" });
+    assert.deepEqual(stale, before, "the queue's own entry isn't touched");
+});
+
+test("a value that a node only changes on its way to the queue stays as the workflow has it", () => {
+    const item = withNames(named("a", "Portrait"));
+    item[2]["5"].inputs.text = "resolved text";   // e.g. a wildcard, the widget keeps its template
+    item[2]["24"].inputs.value = ["9", 0];        // linked: the widget's value isn't used
+    assert.deepEqual(runWorkflow(item), item[3].extra_pnginfo.workflow);
+    assert.equal(runWorkflow([0, "x", {}, {}, []]), null);
 });
 
 test("validation errors name the node of the run they belong to", () => {
