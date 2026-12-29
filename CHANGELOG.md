@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.3.0
 
 - Live stage: the running job's preview is pinned above the *Queue* / *History* tabs, on every device and for runs queued by timers or scripts too, with a progress bar, the time left and a big *Interrupt* (which stops that run only). Tapping its top line (or **▾**) collapses it to a slim bar with just the progress, remembered per device; the slim bar has no *Interrupt*, so opening it again can never stop the run. It replaces the small preview on the running row.
 - Tap the preview for a full-screen live view: it keeps updating, zooms like the gallery viewer (pinch, double-tap, drag) and has progress and a big *Interrupt* at the bottom. When the run ends it stays on the last frame and says *Finished*, *Interrupted* or *Failed*; a run that starts meanwhile takes it over. ✕ or Esc closes it, and it keeps working if the panel closes under it.
