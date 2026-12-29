@@ -258,6 +258,21 @@ class HistoryFilterTest(DbTest):
         self.assertEqual(persistence.history_workflows(),
                          [{"name": None, "count": 2}, {"name": "Wf", "count": 2}, {"name": "Other", "count": 1}])
 
+    def test_pinned_filter_combines_with_the_others_and_with_paging(self):
+        for pid, name, state in [("a", "Wf", "success"), ("b", "Wf", "error"), ("c", "Other", "success"), ("d", "Wf", "success")]:
+            persistence.record_history(run(pid, name, state))
+        for pid in ("a", "b", "c"):
+            persistence.set_pinned(pid, True)
+        listed = lambda **filters: ids(persistence.list_history(pinned=True, **filters)[0])
+        self.assertEqual(listed(), ["c", "b", "a"])
+        self.assertEqual(listed(workflow="Wf", status="success"), ["a"])
+        self.assertEqual(listed(q="other"), ["c"])
+        page, more = persistence.list_history(limit=2, pinned=True)
+        self.assertEqual((ids(page), more), (["c", "b"], True))
+        self.assertEqual(listed(before=page[-1]["id"]), ["a"])
+        persistence.set_pinned("c", False)
+        self.assertEqual(listed(), ["b", "a"])
+
     def test_filters_read_the_covering_index_and_then_only_the_pages_rows(self):
         with contextlib.closing(sqlite3.connect(persistence._DB_PATH)) as conn:
             self.assertEqual([row[2] for row in conn.execute("PRAGMA index_info(history_filters)")],
@@ -274,7 +289,7 @@ class HistoryFilterTest(DbTest):
 
         persistence._connect = traced_connect
         try:
-            persistence.list_history(limit=50, before=9, status="error", workflow="Wf", q="cat")
+            persistence.list_history(limit=50, before=9, status="error", workflow="Wf", q="cat", pinned=True)
         finally:
             persistence._connect = orig_connect
         select = next(sql for sql in captured if sql.strip().upper().startswith("SELECT"))
@@ -283,6 +298,7 @@ class HistoryFilterTest(DbTest):
             plan = conn.execute(f"EXPLAIN QUERY PLAN {select}").fetchall()
         detail = " ".join(row[3] for row in plan)
         self.assertIn("USING COVERING INDEX history_filters", detail)
+        self.assertIn("INDEX history_pinned", detail)
         self.assertIn("USING INTEGER PRIMARY KEY", detail)
 
 
@@ -404,7 +420,8 @@ class TaskDoneHookTest(DbTest):
 class HistoryRoutesTest(DbTest, unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.routes = routes = web.RouteTableDef()
-        persistence._register_routes(types.SimpleNamespace(routes=routes))
+        self.server = types.SimpleNamespace(routes=routes, number=0)   # ComfyUI counts from 0 after a restart
+        persistence._register_routes(self.server)
         app = web.Application()
         app.add_routes(routes)
         self.client = TestClient(TestServer(app))
@@ -442,8 +459,26 @@ class HistoryRoutesTest(DbTest, unittest.IsolatedAsyncioTestCase):
         res = await self.client.post("/queue_workbench/history/pin", json={"prompt_id": "a", "pinned": True})
         self.assertEqual(await res.json(), {"pinned": True})
         self.assertEqual([r["pinned"] for r in (await (await listed("")).json())["runs"]], [False, False, True])
+        self.assertEqual(ids((await (await listed("pinned=1")).json())["runs"]), ["a"])
+        self.assertEqual(ids((await (await listed("pinned=1&status=error")).json())["runs"]), [])
         res = await self.client.post("/queue_workbench/history/pin", json={"prompt_id": "gone", "pinned": True})
         self.assertEqual(res.status, 404)
+
+    async def test_runs_queued_after_a_restore_come_after_the_restored_ones(self):
+        put = []
+        persistence._prompt_queue = types.SimpleNamespace(put=put.append)
+        self.addCleanup(setattr, persistence, "_prompt_queue", None)
+        with contextlib.closing(persistence._connect()) as conn:
+            for number in (46, 45.5):
+                conn.execute("INSERT INTO saved_jobs VALUES (?,?,'saved',?,0)",
+                             (f"p{number}", number, json.dumps([number, f"p{number}", {}, {}, []])))
+            conn.commit()
+        res = await self.client.post("/queue_workbench/restore", json={})
+        self.assertEqual(await res.json(), {"restored": 2})
+        self.assertEqual([it[0] for it in put], [45.5, 46])
+        self.assertEqual(self.server.number, 47)
+        await self.client.post("/queue_workbench/restore", json={})
+        self.assertEqual(self.server.number, 47, "nothing left to restore")
 
     async def test_pin_route_rejects_a_malformed_body_instead_of_500ing(self):
         persistence.record_history(run("a"))

@@ -84,6 +84,7 @@ def _init_db():
             "CREATE INDEX IF NOT EXISTS history_estimates ON history(workflow, workflow_id, sig, status, duration_ms)"
         )
         conn.execute("CREATE INDEX IF NOT EXISTS history_filters ON history(status, workflow, search)")
+        conn.execute("CREATE INDEX IF NOT EXISTS history_pinned ON history(pinned)")
         # Anything still marked live/held when we boot was orphaned by the last
         # shutdown — promote it to the restorable backlog.
         cur = conn.execute(
@@ -375,11 +376,11 @@ def record_history(entry):
         )
 
 
-def list_history(limit=50, before=None, after=None, status=None, workflow=None, q=None):
+def list_history(limit=50, before=None, after=None, status=None, workflow=None, q=None, pinned=False):
     """Finished runs, newest first: every run newer than `after`, else the newest `limit` (older
-    than `before` if given) — of one status, one workflow ("" = the unnamed runs) and containing
-    the text q in the workflow name or a prompt, where given. Returns (runs, more); more = older
-    matching runs exist."""
+    than `before` if given) — of one status, one workflow ("" = the unnamed runs), containing
+    the text q in the workflow name or a prompt, and only the pinned ones, where given. Returns
+    (runs, more); more = older matching runs exist."""
     where, args = [], []
     if after is not None:
         where.append("id > ?")
@@ -399,6 +400,8 @@ def list_history(limit=50, before=None, after=None, status=None, workflow=None, 
     if q:
         where.append("search LIKE ? ESCAPE '\\'")
         args.append("%" + re.sub(r"[\\%_]", r"\\\g<0>", q) + "%")
+    if pinned:
+        where.append("id IN (SELECT id FROM history WHERE pinned = 1)")   # through history_pinned, not the big rows
     sql = "WHERE " + " AND ".join(where) if where else ""
     if after is None:
         sql += " ORDER BY id DESC LIMIT ?"
@@ -532,6 +535,8 @@ def _register_routes(server):
                 number, _pid, prompt, extra_data, outputs = json.loads(item_json)
                 # Re-enqueue. Empty sensitive dict — stale tokens are not restored.
                 _prompt_queue.put((number, prompt_id, prompt, extra_data, outputs, {}))
+                # ComfyUI counts from 0 after a restart; without this, new runs would go first
+                server.number = max(server.number, int(number) + 1)
                 restored += 1
             except Exception:
                 print(f"[QueueWorkbench] restore failed for {prompt_id}:\n{traceback.format_exc()}")
@@ -574,8 +579,8 @@ def _register_routes(server):
     @routes.get("/queue_workbench/history")
     async def get_history(request):
         """Finished runs, newest first: ?limit=50[&before=<id>] pages back, ?after=<id>
-        returns the runs recorded since; &status=, &workflow= ("" = unnamed) and &q= narrow
-        either to the matching runs. Workflows are cut down (see _list_row)."""
+        returns the runs recorded since; &status=, &workflow= ("" = unnamed), &q= and &pinned=1
+        narrow either to the matching runs. Workflows are cut down (see _list_row)."""
         query = request.rel_url.query
         try:
             limit = int(query.get("limit", 50))
@@ -586,7 +591,8 @@ def _register_routes(server):
         status = query.get("status")
         if status and status not in HISTORY_STATUSES:
             return web.json_response({"error": f"status must be one of {', '.join(HISTORY_STATUSES)}"}, status=400)
-        runs, more = list_history(limit, before, after, status, query.get("workflow"), query.get("q"))
+        runs, more = list_history(limit, before, after, status, query.get("workflow"), query.get("q"),
+                                  query.get("pinned") == "1")
         return web.json_response({"runs": runs, "more": more})
 
     # Before /history/{prompt_id}: older aiohttp (3.9) matches routes in the order they were added
