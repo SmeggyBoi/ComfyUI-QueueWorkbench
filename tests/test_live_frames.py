@@ -1,10 +1,16 @@
 """Run from the repo root: ~/ComfyUI/venv/bin/python -m unittest discover -s tests -v"""
+import base64
 import importlib.util
 import io
 import pathlib
 import unittest
 
 from PIL import Image
+
+try:
+    import av
+except ImportError:
+    av = None
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location("qm_live_frames", ROOT / "live_frames.py")
@@ -17,6 +23,35 @@ PNG = b"\x89PNG\r\n\x1a\npng-body"
 
 def solid(size, color):
     return Image.new("RGB", size, color)
+
+
+def kj_event(raw, mime):
+    """What KJNodes' Model Preview Override sends per sampler step."""
+    return {"node_id": "141", "image": base64.b64encode(raw).decode(), "mime": mime, "step": 1, "total": 8}
+
+
+def saved(image, fmt, **options):
+    out = io.BytesIO()
+    image.save(out, format=fmt, **options)
+    return out.getvalue()
+
+
+def ramp(count, size=(64, 48)):
+    """Frames from black to white, so their order and spread can be checked."""
+    return [solid(size, (round(i * 255 / (count - 1)),) * 3) for i in range(count)]
+
+
+def fragmented_mp4(images):
+    """The same container options KJNodes uses: they leave the frame count out of the header."""
+    out = io.BytesIO()
+    with av.open(out, "w", format="mp4", options={"movflags": "frag_keyframe+empty_moov+default_base_moof"}) as box:
+        stream = box.add_stream("libx264", rate=5)
+        stream.width, stream.height = images[0].size
+        stream.pix_fmt = "yuv420p"
+        for image in images:
+            box.mux(stream.encode(av.VideoFrame.from_image(image)))
+        box.mux(stream.encode())
+    return out.getvalue()
 
 
 class LiveFramesTests(unittest.TestCase):
@@ -55,6 +90,48 @@ class LiveFramesTests(unittest.TestCase):
     def test_core_non_rgb_frame_saved_as_jpeg(self):
         self.frames.capture(2, ("JPEG", Image.new("RGBA", (16, 16), (255, 0, 0, 128)), 512))
         self.assertTrue(self.frames.latest().startswith(b"\xff\xd8"))
+
+    def brightness(self):
+        """Of every kept frame, and that each one is a JPEG."""
+        kept = self.frames.frames()["frames"]
+        self.assertTrue(all(f.startswith(b"\xff\xd8") for f in kept))
+        return [Image.open(io.BytesIO(f)).convert("L").getpixel((20, 20)) for f in kept]
+
+    def test_kj_single_image_kept(self):
+        self.assertTrue(self.frames.capture("kj_preview_override", kj_event(saved(solid((80, 60), "red"), "JPEG"), "image/jpeg")))
+        self.assertEqual(self.frames.frames()["count"], 1)
+        self.assertEqual(Image.open(io.BytesIO(self.frames.latest())).size, (80, 60))
+
+    def test_kj_animated_webp_kept_as_frames(self):
+        images = ramp(6)
+        raw = saved(images[0], "WEBP", save_all=True, append_images=images[1:], duration=200)
+        self.assertTrue(self.frames.capture("kj_preview_override", kj_event(raw, "image/webp")))
+        shades = self.brightness()
+        self.assertEqual(len(shades), 6)
+        self.assertEqual(shades, sorted(shades))
+
+    @unittest.skipUnless(av, "PyAV not installed")
+    def test_kj_mp4_thinned_to_the_cap_over_the_whole_clip(self):
+        self.assertTrue(self.frames.capture("kj_preview_override", kj_event(fragmented_mp4(ramp(121)), "video/mp4")))
+        shades = self.brightness()
+        self.assertEqual(len(shades), 50)
+        self.assertEqual(shades, sorted(shades))
+        self.assertLess(shades[0], 10)
+        self.assertGreater(shades[-1], 245)
+
+    def test_kj_event_is_a_step_of_its_own(self):
+        event = kj_event(saved(solid((8, 8), "red"), "JPEG"), "image/jpeg")
+        self.frames.capture("kj_preview_override", event)
+        first = self.frames.frames()
+        self.now[0] += 0.01
+        self.frames.capture("kj_preview_override", event)
+        second = self.frames.frames()
+        self.assertEqual((second["count"], second["step_id"]), (1, first["step_id"] + 1))
+        self.assertNotEqual(second["version"], first["version"])
+
+    def test_kj_event_without_an_image_rejected(self):
+        self.assertFalse(self.frames.capture("kj_preview_override", {"node_id": "141", "step": 0, "sigmas": [1.0]}))
+        self.assertIsNone(self.frames.latest())
 
     def test_other_events_rejected(self):
         for event, data in (("status", {}), (3, b"\xff\xd8"), (2, "not a tuple"), (4, (None, {}))):

@@ -1,8 +1,10 @@
 """
 Live preview frames, kept server-side so any connected client can poll them.
-Takes the three shapes previews arrive in: raw JPEG/PNG bytes (event 1: VHS animated previews,
-the WanVideo wrapper) and core ComfyUI's PIL tuples (event 2, and event 4 with metadata).
+Takes the four shapes previews arrive in: raw JPEG/PNG bytes (event 1: VHS animated previews,
+the WanVideo wrapper), core ComfyUI's PIL tuples (event 2, and event 4 with metadata) and the
+base64 clips of KJNodes' Model Preview Override (its own event, usually instead of the others).
 """
+import base64
 import io
 import threading
 import time
@@ -57,6 +59,30 @@ def _encode(image_type, image, max_size):
     return out.getvalue()
 
 
+def _spread(count, limit):
+    """At most `limit` frame numbers, evenly over the whole clip."""
+    if count <= limit:
+        return set(range(count))
+    return {round(i * (count - 1) / (limit - 1)) for i in range(limit)}
+
+
+def _clip_images(raw, mime, limit):
+    """The images of a KJNodes clip: MP4, animated WebP or a single JPEG."""
+    if mime == "video/mp4":
+        import av       # comes with ComfyUI; only these clips need it
+        with av.open(io.BytesIO(raw)) as clip:      # fragmented, so the header has no frame count
+            count = sum(1 for packet in clip.demux(video=0) if packet.size)
+        wanted = _spread(count, limit)
+        with av.open(io.BytesIO(raw)) as clip:
+            return [f.to_image() for i, f in enumerate(clip.decode(video=0)) if i in wanted]
+    with Image.open(io.BytesIO(raw)) as clip:
+        images = []
+        for i in sorted(_spread(getattr(clip, "n_frames", 1), limit)):
+            clip.seek(i)
+            images.append(clip.convert("RGB"))
+        return images
+
+
 class _Frame:
     """One preview frame. Core's PIL images are encoded on first read, so the sampler thread
     only stores a reference."""
@@ -82,7 +108,7 @@ class LiveFrames:
         self._step_id = 0                           # increments each time a new step starts
         self._version = int(clock() * 1000)         # changes with every kept frame, even across restarts
         self._last_frame_time = 0.0
-        self._last_was_core = False
+        self._last_was_whole_step = False
         self._prompt_id = None                      # the run the frames belong to
         self._lock = threading.Lock()               # send_sync runs on the sampler thread
 
@@ -92,27 +118,32 @@ class LiveFrames:
             return self._version
 
     def capture(self, event, data):
-        """Keep the frame in a preview event. True if there was one."""
-        core = False
+        """Keep the frame, or the clip's frames, in a preview event. True if there was one."""
+        whole_step = True
         if event == 1 or event == "b_preview":
             jpeg = _find_jpeg(data)
-            frame = _Frame(data=jpeg) if jpeg else None
+            frames = [_Frame(data=jpeg)] if jpeg else []
+            whole_step = False
+        elif event == "kj_preview_override":
+            # Decoded right here: KJNodes sends clips from a thread of its own, not the sampler's
+            raw = base64.b64decode(data.get("image") or "")
+            images = _clip_images(raw, data.get("mime"), self._frames.maxlen) if raw else []
+            frames = [_Frame(data=_encode("JPEG", image, None)) for image in images]
         else:
             source = _core_preview(event, data)
-            frame = _Frame(source=source) if source else None
-            core = True
-        if frame is None:
+            frames = [_Frame(source=source)] if source else []
+        if not frames:
             return False
         now = self._clock()
         with self._lock:
-            # A gap in frames starts a new step. Core sends one frame per sampler step, so each of
-            # its frames is a step of its own, however fast the sampler is.
-            new_step = core or self._last_was_core or now - self._last_frame_time > self._step_gap_s
+            # A gap in frames starts a new step. Core sends one frame per sampler step and KJNodes one
+            # clip, so each of those is a step of its own, however fast the sampler is.
+            new_step = whole_step or self._last_was_whole_step or now - self._last_frame_time > self._step_gap_s
             if new_step and self._frames:
                 self._clear_locked()
             self._last_frame_time = now
-            self._last_was_core = core
-            self._frames.append(frame)
+            self._last_was_whole_step = whole_step
+            self._frames.extend(frames)
             self._version += 1
         return True
 

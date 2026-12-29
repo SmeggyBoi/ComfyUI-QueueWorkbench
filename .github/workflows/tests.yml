@@ -13,11 +13,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install aiohttp
+      - run: pip install aiohttp pillow av
       - run: node tests/test_edit_diff.mjs
       - run: node tests/test_history.mjs
       - run: node tests/test_estimates.mjs
       - run: node tests/test_variations.mjs
       - run: node tests/test_compare.mjs
       - run: node tests/test_freeze.mjs
+      - run: node tests/test_live_preview.mjs
       - run: python -m unittest discover -s tests -v
