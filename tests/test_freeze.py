@@ -28,6 +28,7 @@ class FakeQueue:
         self.queue = []
         self.taken = []
         self.flags = {}
+        self.on_change = lambda: None
 
     def put(self, item):
         with self.mutex:
@@ -53,10 +54,11 @@ class FakeQueue:
         with self.mutex:
             return [], list(self.queue)
 
-    def delete(self, prompt_id):
+    def delete_queue_item(self, function):
         with self.mutex:
-            self.queue[:] = [it for it in self.queue if it[1] != prompt_id]
+            self.queue[:] = [it for it in self.queue if not function(it)]
             heapq.heapify(self.queue)
+            return True
 
 
 def item(number, prompt_id):
@@ -155,8 +157,29 @@ class FreezeTest(unittest.TestCase):
 
     def test_an_edit_of_a_deleted_run_no_longer_holds_the_queue(self):
         freeze.start_edit("t1", "b")
-        self.q.delete("b")
+        self.q.delete_queue_item(lambda it: it[1] == "b")
         self.assertEqual(self.q.get(timeout=2)[0][1], "a")
+
+    def test_every_release_wakes_a_worker_that_sleeps_until_on_change(self):
+        # ComfyUI 0.49 (main.py): get(timeout=0), then sleep up to 1000 s until queue.on_change()
+        releases = {
+            "resume":   (lambda: freeze.set_paused(True), lambda: freeze.set_paused(False)),
+            "end edit": (lambda: freeze.start_edit("t1", "b"), lambda: freeze.end_edit("t1")),
+            "unfreeze": (lambda: freeze.start_edit("t1", "b"), freeze.clear_edits),
+            "delete":   (lambda: freeze.start_edit("t1", "b"),
+                         lambda: self.q.delete_queue_item(lambda it: it[1] == "b")),
+        }
+        for name, (hold, release) in releases.items():
+            with self.subTest(name):
+                self.q = fresh_queue("a", "b", "c")
+                woken = threading.Event()
+                self.q.on_change = woken.set   # the worker sets it after install()
+                hold()
+                self.assertIsNone(self.q.get(timeout=0))
+                woken.clear()
+                release()
+                self.assertTrue(woken.is_set())
+                self.assertEqual(self.q.get(timeout=0)[0][1], "a")
 
     def test_two_edits_of_one_run_hold_until_both_end(self):
         freeze.start_edit("t1", "b")
