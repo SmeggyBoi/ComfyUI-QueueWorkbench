@@ -57,7 +57,8 @@ _pending_outputs = []
 # TRAILING-EDGE debounce: a workflow can fire many execution_success events (e.g. one per VHS
 # meta_batch iteration, then an enhance pass). Send ONE notification carrying the final output:
 # remember the newest collected output on every success and fire once the burst has been quiet
-# for ntfy_quiet_seconds.
+# for ntfy_quiet_seconds. VHS marks its unfinished passes; those never notify, whatever the setting.
+_unfinished_pass = [False]
 _ntfy_timer  = [None]
 _ntfy_lock   = threading.Lock()
 _best_output = [None]       # newest (fname, subfolder, ftype) seen in the current burst
@@ -85,6 +86,8 @@ def _collect_outputs(data):
     if not isinstance(data, dict):
         return
     outputs = data.get("output") or {}        # 'output' can be present but None (subgraphs/bypassed)
+    if outputs.get("unfinished_batch"):
+        _unfinished_pass[0] = True
     for key in ("images", "gifs", "videos", "files"):
         for item in (outputs.get(key) or []):
             if isinstance(item, dict) and "filename" in item:
@@ -174,6 +177,7 @@ def _hooked_send_sync(event, data, sid=None):
         _frames.on_event(event, data)
         if _config["ntfy_url"]:
             if event == "execution_start":
+                _unfinished_pass[0] = False
                 _summary.on_start()
             elif event == "executed":
                 _collect_outputs(data)
@@ -182,7 +186,8 @@ def _hooked_send_sync(event, data, sid=None):
             elif event == "execution_success":
                 name, prompt_id, retry_of = _run_info(data)
                 _summary.on_finished(name, "success", prompt_id, retry_of)
-                _notify_complete()
+                if not _unfinished_pass[0]:
+                    _notify_complete()
             elif event == "execution_interrupted":
                 name, prompt_id, retry_of = _run_info(data)
                 _summary.on_finished(name, "interrupted", prompt_id, retry_of)
